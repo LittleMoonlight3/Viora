@@ -804,6 +804,22 @@ class AddressBox : Control
 {
     public readonly TextBox Box = new() { BorderStyle = BorderStyle.None, BackColor = Theme.Field, ForeColor = Theme.Text, Font = Theme.Big };
     float K => DeviceDpi / 96f;
+    string zoom;
+    public event Action ZoomReset;
+
+    // "125 %" at the right end while the page is zoomed; a click goes back to 100 %. null hides it.
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public string Zoom
+    {
+        get => zoom;
+        set { if (zoom == value) return; zoom = value; PerformLayout(); Invalidate(); }
+    }
+
+    Rectangle ZoomRect => zoom == null ? Rectangle.Empty
+        : new Rectangle(Width - (int)(64 * K), (int)(5 * K), (int)(54 * K), Height - (int)(10 * K));
+
+    protected override void OnMouseMove(MouseEventArgs e) => Cursor = ZoomRect.Contains(e.Location) ? Cursors.Hand : Cursors.Default;
+    protected override void OnMouseClick(MouseEventArgs e) { if (ZoomRect.Contains(e.Location)) ZoomReset?.Invoke(); }
 
     public AddressBox()
     {
@@ -818,7 +834,8 @@ class AddressBox : Control
     protected override void OnLayout(LayoutEventArgs e)
     {
         int x = (int)(34 * K);
-        Box.SetBounds(x, (Height - Box.Height) / 2, Width - x - (int)(14 * K), Box.Height);
+        int right = zoom == null ? (int)(14 * K) : (int)(70 * K);
+        Box.SetBounds(x, (Height - Box.Height) / 2, Width - x - right, Box.Height);
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -830,6 +847,11 @@ class AddressBox : Control
         using (var b = new SolidBrush(Theme.Field)) g.FillPath(b, path);
         if (Box.Focused) using (var p = new Pen(Theme.Focus, 2 * K)) g.DrawPath(p, path);
         Theme.Glyph(g, "\uE721", new Rectangle((int)(10 * K), 0, (int)(18 * K), Height), Theme.Text, Theme.IconS);
+        if (zoom == null) return;
+        var z = ZoomRect;
+        using (var pill = Theme.Round(z, z.Height / 2f))
+        using (var b = new SolidBrush(Theme.Tab)) g.FillPath(b, pill);
+        TextRenderer.DrawText(g, zoom, Font, z, Theme.Text, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
     }
 }
 
@@ -1131,6 +1153,8 @@ class Browser : Form
             Autocomplete();
         };
         address.Box.LostFocus += (_, _) => suggest.Visible = false;
+        // setting ZoomFactor from code raises no ZoomFactorChanged: hide the % here
+        address.ZoomReset += () => { if (Cur != null) Cur.View.ZoomFactor = 1; address.Zoom = null; };
         suggest.Pick += s => Go(s.Url);
         suggest.Remove += RemoveSuggestion;
         Resize += (_, _) =>
@@ -1413,6 +1437,7 @@ class Browser : Form
         };
         core.NavigationCompleted += (_, e) => { if (e.IsSuccess) reloaded = false; };
         t.View.KeyDown += (_, e) => { if (W().Shortcut(e.KeyData)) e.Handled = true; }; // keys pressed inside the page
+        t.View.ZoomFactorChanged += (_, _) => { if (W().Cur == t) W().UpdateNav(); }; // Ctrl+wheel / Ctrl +/-: show the %
         core.SourceChanged += (_, _) =>
         {
             var w = W();
@@ -1741,6 +1766,8 @@ class Browser : Form
         forward.Enabled = Core?.CanGoForward ?? false;
         star.Glyph = bookmarks != null && bookmarks.Any(b => b.Url == Core?.Source) ? "\uE735" : "\uE734";
         star.Invalidate();
+        var z = Cur?.View.ZoomFactor ?? 1;
+        address.Zoom = Math.Abs(z - 1) < 0.005 ? null : $"{Math.Round(z * 100)} %";
     }
 
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
