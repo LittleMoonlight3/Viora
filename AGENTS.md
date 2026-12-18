@@ -37,3 +37,70 @@ Add a check to `SelfTest()` in `Program.cs` for new logic (parsers, URL handling
 - WebView2 events run on the UI thread: keep `WebResourceRequested` filters narrow (documents, scripts, pings).
 - Menus and popups must stay inside the current monitor (`FitInside`).
 - Never commit or print personal data from `%LOCALAPPDATA%\NavegadorLigero`.
+- The repo is public (github.com/LittleMoonlight3/Viora): commit with the GitHub noreply identity set in this
+  repo's git config, never a personal e-mail.
+
+## Working with the user
+
+- The user writes in Spanish: answer in Spanish. Code, comments and commits stay in English/Spanish as they are.
+- The user runs `publish\Viora.exe` all day. Before publishing, ask them to close Viora (the exe is locked) and wait
+  for "ya". Never kill their Viora; close only instances you started (by process id), with `CloseMainWindow`.
+- Never click or type into a window blindly: check the window handle is really Viora's main window first.
+- Measure before claiming a speed or memory change (startup trace pattern below), and say what was not tested.
+
+## Features (all in Program.cs)
+
+- Frameless dark window, tabs in the title bar, maximize keeps the taskbar visible, remembers monitor/position/state.
+- Tabs: drag to reorder, drag out to a new window, drag onto another window to merge (live, no reload),
+  drop marker while dragging, close last tab shows the new-tab page. Restored tabs start their engine only when
+  first selected. Idle tabs unload after 30 min (3 min when the engine uses > 1 GB); current and audible tabs never.
+- Address bar: suggestions from history (sites, past searches, match by page title, e.g. "gm" -> Gmail), inline
+  completion, X / Shift+Del removes a suggestion. Per-visit parsing cached (`Suggestions.Of`): ~28 ms per key with
+  20k visits (was ~275 ms).
+- Bookmarks bar: add/edit/delete (dialog prefilled from the current page), drag to reorder, shared by all windows.
+- Menu (⋯): new tab, new window, incognito window (in-memory profile, no history/session/icons on disk), history
+  (Ctrl+H), downloads (Ctrl+J), settings page (clear browsing data, search engine DuckDuckGo/Google/Bing stored in
+  `buscador.txt`, default-browser button).
+- Right-click on selected text: "Buscar ... en <engine>".
+- Volume boost per tab 0-600 % (Web Audio gain), button in the toolbar.
+- Chrome Web Store extensions: CRX downloaded and loaded with `AddBrowserExtensionAsync`, only from the store page and
+  after a confirmation. No extension toolbar UI in WebView2: "Abrir panel" opens the popup page in a tab.
+- Privacy/security: hosts blocklist on documents/scripts/pings, tracking prevention Balanced (Strict broke Gmail's
+  icons), HTTPS-first with http fallback for sites without https, SmartScreen, confirmation before downloading
+  programs/scripts, web notifications always denied, no password autosave.
+- Default browser: HKCU registration on every start (ProgIDs `NavegadorLigeroURL/HTML`), single instance via mutex
+  + named pipe that forwards links to the running window. Start Menu shortcut "Viora".
+- Atomic writes (`Store.WriteAtomic`) for session, bookmarks, history and window placement.
+
+## Decisions (and why)
+
+- Video froze on one frame while sound/time kept going: fixed by disabling native occlusion, background video
+  optimizations, media suspend, DirectComposition video overlays and hardware video decode, plus a script that
+  makes pages believe they are always visible. Costs some CPU; do not revert without testing YouTube across
+  monitor moves and fullscreen.
+- The WinForms WebView2 control does not call ProcessCmdKey: shortcuts are handled in each view's KeyDown.
+- `Repaint()` calls `NotifyParentWindowPositionChanged` through the private `_coreWebView2Controller` field on
+  monitor/state change; hiding/showing the view to repaint froze video, so it is not done.
+- Memory threshold is a fixed 1 GB (RAM/8 never triggered on a 32 GB PC).
+- Popup windows from pages become tabs.
+
+## Measuring startup
+
+Temporary trace: write elapsed ms to a file named by env var `VIORA_TRACE` at main, window shown, engine ready,
+first view ready, first navigation, content loading, first navigation completed. Build old and new commits in
+`git worktree`s, launch each 3 times alternating, close with `CloseMainWindow`, compare. Remove the trace after.
+Last result (session YouTube + Facebook): window ~220 ms, engine ~230 ms, first content ~850-950 ms, YouTube
+fully loaded ~2.1-2.2 s (the last second is YouTube itself).
+
+## Not verified on screen yet
+
+Incognito window, settings page, search-engine switch, HTTPS-first fallback, download warning, extension install
+confirmation, external links with several windows, bookmarks with two windows, crash reload, frozen-video fix
+with software decoding, live tab move/merge, memory-pressure unloading, Pie Adblock effectiveness.
+
+## Ideas not done (from a code review; reasons)
+
+- Pages always "visible" and software video decode: kept, they fix the frozen video (see Decisions).
+- Protect half-filled forms from idle unloading: no cheap detection; Chrome discards tabs the same way.
+- Split Program.cs into folders, native new-tab page, Ctrl+Shift+T, pinned/muted tabs, download manager,
+  per-site blocker exceptions: possible later, only on request.
