@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <!-- Workstation GC without the background thread: less RAM for a UI app -->
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <AssemblyName>Viora</AssemblyName>
+    <Product>Viora</Product>
+    <AssemblyTitle>Viora</AssemblyTitle>
+    <Description>Viora</Description>
+    <ApplicationIcon>viora.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="bloqueo.txt" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="viora.ico" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4402.50" />
+  </ItemGroup>
+</Project>
