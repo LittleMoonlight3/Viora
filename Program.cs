@@ -129,6 +129,8 @@ static class Program
         ok &= Suggestions.Complete("g", mail) == null && Suggestions.For("gm", mail)[0].Url == "https://mail.google.com/"
             && Suggestions.Complete("gd", mail) == "gds.google.com";
         ok &= Browser.Risky(@"C:\x\setup.EXE") && Browser.Risky("a.ps1") && !Browser.Risky("foto.png") && !Browser.Risky("doc.pdf");
+        ok &= Browser.SiteHost("https://WWW.YouTube.com/watch?v=1") == "www.youtube.com" && Browser.SiteHost("about:blank") == null
+            && Browser.SiteHost("javascript:alert(1)") == null && Browser.SiteHost("file:///C:/a.html") == null;
         // HTTPS first
         ok &= Browser.HttpsUrl("http://example.com/a?b=1") == "https://example.com/a?b=1"
             && Browser.HttpsUrl("http://localhost:3000/") == null && Browser.HttpsUrl("http://192.168.1.1/") == null
@@ -161,6 +163,16 @@ static class Blocker
             if (d.Contains("localhost") || d == "0.0.0.0" || d == "broadcasthost") continue;
             Domains.Add(d);
         }
+    }
+
+    // Sites (top-level host) where the user turned blocking off, from the menu. Kept in excepciones.txt.
+    static readonly string AllowedFile = Path.Combine(Store.Dir, "excepciones.txt");
+    public static readonly HashSet<string> Allowed = File.Exists(AllowedFile)
+        ? new(File.ReadAllLines(AllowedFile).Where(l => l.Length > 0), StringComparer.OrdinalIgnoreCase) : new(StringComparer.OrdinalIgnoreCase);
+    public static void SaveAllowed()
+    {
+        Directory.CreateDirectory(Store.Dir);
+        Store.WriteAtomic(AllowedFile, string.Join("\n", Allowed));
     }
 
     // Blocks the domain and all its subdomains.
@@ -555,6 +567,8 @@ static class Store
         WriteAtomic(Path.Combine(Dir, file), JsonSerializer.Serialize(list));
     }
 
+    public static string ReadText(string file) => File.Exists(Path.Combine(Dir, file)) ? File.ReadAllText(Path.Combine(Dir, file)) : "";
+
     // Write to a temp file, then swap it in: a crash mid-write leaves the old file whole, never half a file.
     public static void WriteAtomic(string path, string text)
     {
@@ -613,6 +627,20 @@ class Tab
     public bool Started; // engine (WebView2) created; restored tabs start it only when first shown
     public DateTime HiddenAt = DateTime.MaxValue;
     public int Volume = 100; // percent, 0-600
+    public bool Audible, Muted; // shown as a speaker on the tab; a click there mutes/unmutes
+}
+
+// Borderless notice that never takes focus from the page (used for finished downloads).
+class Toast : Form
+{
+    public Toast()
+    {
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        BackColor = Theme.Field;
+    }
+    protected override bool ShowWithoutActivation => true;
 }
 
 // Tabs drawn inside the title bar, plus minimize/maximize/close.
@@ -620,7 +648,7 @@ class TabStrip : Control
 {
     public List<Tab> Tabs;
     public int Sel;
-    public event Action<int> SelectAt, CloseAt, MenuAt;
+    public event Action<int> SelectAt, CloseAt, MenuAt, MuteAt;
     public event Action<int, Point> DetachAt; // tab dropped outside the strip, at this screen point
     public event Action<int, Point> Dragging; // tab dragged outside the strip: show where it will land
     public event Action DragEnd;
@@ -646,6 +674,8 @@ class TabStrip : Control
         return new(S(6) + i * w, S(4), w - S(4), Height - S(6));
     }
     Rectangle CloseRect(Rectangle t) => new(t.Right - S(24), t.Y + (t.Height - S(18)) / 2, S(18), S(18));
+    Rectangle SpeakerRect(Rectangle t) => new(t.Right - S(46), t.Y + (t.Height - S(18)) / 2, S(18), S(18));
+    bool HasSpeaker(int i) => Tabs[i].Audible || Tabs[i].Muted;
     Rectangle AddRect { get { var r = TabRect(Tabs.Count); return new(r.X + S(2), r.Y + (r.Height - S(26)) / 2, S(26), S(26)); } }
 
     bool IsEmpty(Point p) =>
@@ -678,7 +708,15 @@ class TabStrip : Control
             int x = r.X + S(10);
             if (Tabs[i].Icon != null) g.DrawImage(Tabs[i].Icon, x, r.Y + (r.Height - S(16)) / 2, S(16), S(16));
             var cr = CloseRect(r);
-            TextRenderer.DrawText(g, Tabs[i].Title, Theme.Ui, new Rectangle(x + S(22), r.Y, cr.X - x - S(24), r.Height), Theme.Text,
+            int textEnd = cr.X;
+            if (HasSpeaker(i))
+            {
+                var sr = SpeakerRect(r);
+                textEnd = sr.X;
+                if (sr.Contains(mouse)) using (var b = new SolidBrush(Theme.Field)) g.FillEllipse(b, sr);
+                Theme.Glyph(g, Tabs[i].Muted ? "\uE74F" : "\uE767", sr, Theme.Text, Theme.IconS);
+            }
+            TextRenderer.DrawText(g, Tabs[i].Title, Theme.Ui, new Rectangle(x + S(22), r.Y, textEnd - x - S(24), r.Height), Theme.Text,
                 TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
             if (cr.Contains(mouse)) using (var b = new SolidBrush(Theme.Field)) g.FillEllipse(b, cr);
             Theme.Glyph(g, "\uE8BB", cr, Theme.Text, Theme.IconS);
@@ -737,6 +775,7 @@ class TabStrip : Control
             var r = TabRect(i);
             if (!r.Contains(p)) continue;
             if (e.Button == MouseButtons.Middle || CloseRect(r).Contains(p)) CloseAt?.Invoke(i);
+            else if (HasSpeaker(i) && SpeakerRect(r).Contains(p)) MuteAt?.Invoke(i);
             else SelectAt?.Invoke(i);
             break;
         }
@@ -1041,6 +1080,7 @@ class Browser : Form
         strip.Tabs = tabs;
         strip.SelectAt += SelectTab;
         strip.CloseAt += CloseTab;
+        strip.MuteAt += i => { if (tabs[i].View.CoreWebView2 is { } c) c.IsMuted = !c.IsMuted; };
         strip.Add += () => _ = NewTab();
         strip.Min += () => WindowState = FormWindowState.Minimized;
         strip.Max += () => WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized;
@@ -1091,6 +1131,22 @@ class Browser : Form
         Item("Descargas", "Ctrl+J", () => Core?.OpenDefaultDownloadDialog());
         mainMenu.Items.Add(new ToolStripSeparator());
         Item("Configuración", "", OpenSettings);
+        mainMenu.Items.Add(new ToolStripSeparator());
+        // per-site exception for Viora's blocklist (Pie Adblock has its own rules and keeps blocking)
+        var blockHere = new ToolStripMenuItem("Bloquear anuncios en este sitio", null, (_, _) =>
+        {
+            if (SiteHost(Core?.Source) is not { } h) return;
+            if (!Blocker.Allowed.Remove(h)) Blocker.Allowed.Add(h);
+            Blocker.SaveAllowed();
+            Core.Reload();
+        });
+        mainMenu.Items.Add(blockHere);
+        mainMenu.Opening += (_, _) =>
+        {
+            var h = SiteHost(Core?.Source);
+            blockHere.Enabled = h != null;
+            blockHere.Checked = h == null || !Blocker.Allowed.Contains(h);
+        };
         IconButton menuButton = null;
         menuButton = new IconButton("\uE712", () => mainMenu.Show(menuButton, new Point(menuButton.Width - mainMenu.Width, menuButton.Height)))
             { Dock = DockStyle.Right, Width = S(38) };
@@ -1154,7 +1210,13 @@ class Browser : Form
         };
         address.Box.LostFocus += (_, _) => suggest.Visible = false;
         // setting ZoomFactor from code raises no ZoomFactorChanged: hide the % here
-        address.ZoomReset += () => { if (Cur != null) Cur.View.ZoomFactor = 1; address.Zoom = null; };
+        address.ZoomReset += () =>
+        {
+            if (Cur == null) return;
+            Cur.View.ZoomFactor = 1;
+            address.Zoom = null;
+            if (!incognito) RememberZoom(SiteHost(Core?.Source), 1);
+        };
         suggest.Pick += s => Go(s.Url);
         suggest.Remove += RemoveSuggestion;
         Resize += (_, _) =>
@@ -1192,7 +1254,8 @@ class Browser : Form
             // Reopen last session's tabs; they load only when selected, to keep startup fast and RAM low.
             var session = Store.Load("sesion.json", () => new());
             foreach (var s in session) await NewTab(s.Url, s.Name);
-            if (session.Count > 0 && StartUrl == null) SelectTab(0); // opened by a link: only that page loads
+            if (session.Count > 0 && StartUrl == null) // opened by a link: only that page loads
+                SelectTab(Math.Clamp(int.TryParse(Store.ReadText(ActiveFile), out var a) ? a : 0, 0, tabs.Count - 1));
             else if (session.Count == 0 && StartUrl == null) await NewTab();
             if (StartUrl != null) await NewTab(StartUrl); // opened by clicking a link in another app
             StartUrl = null;
@@ -1254,12 +1317,18 @@ class Browser : Form
         return new Rectangle(Math.Clamp(r.X, area.Left, area.Right - w), Math.Clamp(r.Y, area.Top, area.Bottom - h), w, h);
     }
 
+    const string ActiveFile = "pestana-activa.txt";
+
     void SaveSession()
     {
         if (env == null || incognito) return; // still starting: keep the previous session file
-        Store.Save("sesion.json", Open.Append(this).Distinct().Where(b => !b.incognito).SelectMany(b => b.tabs)
-            .Select(t => new Link(t.Title, t.Pending ?? Display(t.View.CoreWebView2?.Source)))
-            .Where(l => l.Url.Length > 0).ToList());
+        var kept = Open.Append(this).Distinct().Where(b => !b.incognito).SelectMany(b => b.tabs)
+            .Select(t => (Tab: t, Link: new Link(t.Title, t.Pending ?? Display(t.View.CoreWebView2?.Source))))
+            .Where(x => x.Link.Url.Length > 0).ToList();
+        Store.Save("sesion.json", kept.Select(x => x.Link).ToList());
+        // tab to show on next start: this window's current one (or the nearest kept tab before it)
+        int active = Math.Max(0, kept.FindIndex(x => x.Tab == Cur));
+        Store.WriteAtomic(Path.Combine(Store.Dir, ActiveFile), active.ToString());
     }
 
     // ---- custom title bar: whole window is client area, edges resize, strip drags ----
@@ -1329,7 +1398,7 @@ class Browser : Form
 
     // ---- tabs ----
     // restoredTitle != null: tab from the last session, loads when first selected
-    async Task NewTab(string url = null, string restoredTitle = null)
+    async Task NewTab(string url = null, string restoredTitle = null, bool background = false)
     {
         var t = new Tab { View = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = Theme.Page } };
         if (restoredTitle != null) { t.Title = restoredTitle; t.Pending = url; }
@@ -1337,7 +1406,8 @@ class Browser : Form
         tabs.Add(t);
         // A restored tab costs nothing until clicked: each engine view took ~0.1-0.3 s at startup, one after another.
         if (restoredTitle != null) { t.View.Visible = false; strip.Invalidate(); return; }
-        SelectTab(tabs.Count - 1);
+        if (background) { t.View.Visible = false; t.HiddenAt = DateTime.UtcNow; strip.Invalidate(); } // middle click: stay here
+        else SelectTab(tabs.Count - 1);
         await Start(t, url);
     }
 
@@ -1397,6 +1467,7 @@ class Browser : Form
             core.AddWebResourceRequestedFilter("*", ctx, CoreWebView2WebResourceRequestSourceKinds.Document);
         core.WebResourceRequested += (_, e) =>
         {
+            if (Blocker.Allowed.Count > 0 && SiteHost(core.Source) is { } site && Blocker.Allowed.Contains(site)) return; // site exception
             if (Uri.TryCreate(e.Request.Uri, UriKind.Absolute, out var u) && Blocker.IsBlocked(u.Host))
                 e.Response = env.CreateWebResourceResponse(null, 403, "Blocked", "");
         };
@@ -1471,8 +1542,36 @@ class Browser : Form
         };
         core.HistoryChanged += (_, _) => { if (W() is var w && w.Cur == t) w.UpdateNav(); };
         core.NewWindowRequested += (_, e) => { e.Handled = true; _ = W().NewTab(e.Uri); }; // popups become tabs
+        core.IsDocumentPlayingAudioChanged += (_, _) => { t.Audible = core.IsDocumentPlayingAudio; W().strip.Invalidate(); };
+        core.IsMutedChanged += (_, _) => { t.Muted = core.IsMuted; W().strip.Invalidate(); };
+        // Middle click / Ctrl+click on a link: like Chrome, open it in a tab behind the current one. The engine does not
+        // say how a new window was asked for, so the page tells us (top frame only: frames cannot message the host).
+        await core.AddScriptToExecuteOnDocumentCreatedAsync("""
+            if (window === top && window.chrome && chrome.webview) {
+              const bg = e => {
+                const a = e.target.closest && e.target.closest('a[href]');
+                if (!a || !/^https?:/i.test(a.href)) return;
+                e.preventDefault(); e.stopImmediatePropagation();
+                chrome.webview.postMessage({ bgTab: a.href });
+              };
+              addEventListener('auxclick', e => { if (e.button === 1) bg(e); }, true);
+              addEventListener('click', e => { if (e.button === 0 && (e.ctrlKey || e.metaKey)) bg(e); }, true);
+            }
+            """);
+        // remembered zoom per site; applied when the tab moves to another site
+        string zoomHost = null;
+        core.SourceChanged += (_, _) =>
+        {
+            var h = SiteHost(core.Source);
+            if (h == zoomHost) return;
+            zoomHost = h;
+            t.View.ZoomFactor = h != null && SiteZoom.TryGetValue(h, out var z) ? z : 1;
+        };
+        t.View.ZoomFactorChanged += (_, _) => { if (!incognito) RememberZoom(SiteHost(core.Source), t.View.ZoomFactor); };
         core.DownloadStarting += (_, e) =>
         {
+            var op = e.DownloadOperation;
+            op.StateChanged += (_, _) => { if (op.State == CoreWebView2DownloadState.Completed && !W().IsDisposed) W().DownloadDone(op.ResultFilePath); };
             // The store's "Añadir a Chrome" button asks for a .crx the engine sends to an invalid host
             // ("download interrupted"); install it ourselves instead.
             var m = Regex.Match(e.DownloadOperation.Uri, "x=id%3D([a-p]{32})");
@@ -1526,6 +1625,17 @@ class Browser : Form
         };
         core.WebMessageReceived += (_, e) =>
         {
+            if (e.WebMessageAsJson.StartsWith("{\"bgTab\""))
+            {
+                // any page can send this: only http(s), and at most one tab per 300 ms so a page cannot flood the strip
+                string link;
+                try { link = JsonDocument.Parse(e.WebMessageAsJson).RootElement.GetProperty("bgTab").GetString(); }
+                catch (Exception x) when (x is JsonException or InvalidOperationException or KeyNotFoundException) { return; }
+                if (DateTime.UtcNow - lastBackgroundTab < TimeSpan.FromMilliseconds(300) || SiteHost(link) == null) return;
+                lastBackgroundTab = DateTime.UtcNow;
+                _ = W().NewTab(link, background: true);
+                return;
+            }
             if (!Display(e.Source).Equals("")) return; // only our new-tab page may edit shortcuts
             var msg = JsonDocument.Parse(e.WebMessageAsJson).RootElement;
             if (msg.TryGetProperty("clearData", out var kinds))
@@ -1593,6 +1703,7 @@ class Browser : Form
         else if (t.Pending != null && !t.Started) _ = Start(t, null); // restored tab's first view; new tabs start in NewTab
         UpdateNav();
         if (t.View.CoreWebView2 != null) t.View.CoreWebView2.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Normal;
+        SaveSession(); // remembers which tab was open
 
         var prev = shown;
         shown = t;
@@ -1604,7 +1715,7 @@ class Browser : Form
         }
     }
 
-    // Tabs unseen for 30 min are unloaded (page freed, reloads on click), like Chrome's tab discarding.
+    // Tabs unseen for 10 min are unloaded (page freed, reloads on click), like Chrome's tab discarding.
     // Keeps RAM flat after hours of use with many tabs.
     // Under memory pressure (engine above 1 GB) the wait drops to 3 min, longest-hidden first.
     // Fixed, not a share of RAM: RAM/8 on a 32 GB PC meant 4 GB and the mode never kicked in.
@@ -1613,7 +1724,7 @@ class Browser : Form
     {
         if (env == null) return;
         const long limit = 1L << 30;
-        var wait = EngineBytes(env) > limit ? TimeSpan.FromMinutes(3) : TimeSpan.FromMinutes(30);
+        var wait = EngineBytes(env) > limit ? TimeSpan.FromMinutes(3) : TimeSpan.FromMinutes(10);
         foreach (var t in tabs.OrderBy(x => x.HiddenAt))
         {
             var c = t.View.CoreWebView2;
@@ -1673,6 +1784,56 @@ class Browser : Form
         ".wsf", ".wsh", ".hta", ".lnk", ".reg", ".cpl", ".jar", ".dll", ".iso", ".img", ".vhd", ".vhdx", ".application",
     };
     public static bool Risky(string file) => RiskyTypes.Contains(Path.GetExtension(file ?? ""));
+
+    static DateTime lastBackgroundTab;
+
+    // Host of a web page (null for our own pages), the key for per-site zoom and blocker exceptions.
+    public static string SiteHost(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var u) && u.Scheme is "http" or "https" ? u.Host.ToLowerInvariant() : null;
+
+    static readonly string ZoomFile = Path.Combine(Store.Dir, "zoom.json");
+    static Dictionary<string, double> siteZoom;
+    static Dictionary<string, double> SiteZoom => siteZoom ??= LoadZoom();
+    static Dictionary<string, double> LoadZoom()
+    {
+        try { return File.Exists(ZoomFile) ? JsonSerializer.Deserialize<Dictionary<string, double>>(File.ReadAllText(ZoomFile)) ?? new() : new(); }
+        catch (JsonException) { return new(); }
+    }
+    static void RememberZoom(string host, double zoom)
+    {
+        if (host == null) return;
+        bool reset = Math.Abs(zoom - 1) < 0.005;
+        if (reset ? !SiteZoom.Remove(host) : SiteZoom.TryGetValue(host, out var old) && Math.Abs(old - zoom) < 0.005) return; // nothing changed
+        if (!reset) SiteZoom[host] = zoom;
+        Directory.CreateDirectory(Store.Dir);
+        Store.WriteAtomic(ZoomFile, JsonSerializer.Serialize(SiteZoom));
+    }
+
+    // Small notice at the bottom right of the window when a download finishes, with "Mostrar en carpeta".
+    void DownloadDone(string path)
+    {
+        var f = new Toast { Size = new Size(S(380), S(44)) };
+        var label = new Label { Text = "\u2713  Descargado: " + Path.GetFileName(path), Dock = DockStyle.Fill, ForeColor = Theme.Text,
+            Font = Theme.Ui, TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(S(10), 0, 0, 0), AutoEllipsis = true };
+        var show = new Button { Text = "Mostrar en carpeta", Dock = DockStyle.Right, Width = S(140), FlatStyle = FlatStyle.Flat,
+            ForeColor = Theme.Text, BackColor = Theme.Tab, Font = Theme.Ui };
+        show.FlatAppearance.BorderSize = 0;
+        show.Click += (_, _) =>
+        {
+            System.Diagnostics.Process.Start("explorer.exe", $"/select,\"{path}\"");
+            f.Close();
+        };
+        label.Click += (_, _) => f.Close();
+        f.Controls.Add(label);
+        f.Controls.Add(show);
+        var r = RectangleToScreen(ClientRectangle);
+        f.Location = new Point(r.Right - f.Width - S(16), r.Bottom - f.Height - S(16));
+        var timer = new System.Windows.Forms.Timer { Interval = 8000 };
+        timer.Tick += (_, _) => f.Close();
+        f.FormClosed += (_, _) => timer.Dispose();
+        timer.Start();
+        f.Show(this);
+    }
 
     static readonly HashSet<string> HttpOnly = new(StringComparer.OrdinalIgnoreCase);
 

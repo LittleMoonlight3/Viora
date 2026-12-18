@@ -53,7 +53,11 @@ Add a check to `SelfTest()` in `Program.cs` for new logic (parsers, URL handling
 - Frameless dark window, tabs in the title bar, maximize keeps the taskbar visible, remembers monitor/position/state.
 - Tabs: drag to reorder, drag out to a new window, drag onto another window to merge (live, no reload),
   drop marker while dragging, close last tab shows the new-tab page. Restored tabs start their engine only when
-  first selected. Idle tabs unload after 30 min (3 min when the engine uses > 1 GB); current and audible tabs never.
+  first selected. Idle tabs unload after 10 min (3 min when the engine uses > 1 GB); current and audible tabs never.
+  The open tab is remembered across restarts (`pestana-activa.txt`). A speaker on audible tabs mutes/unmutes.
+  Middle click / Ctrl+click on a link opens a background tab: an injected script (top frame only) posts
+  `{bgTab: url}` because WebView2's NewWindowRequested does not say how the window was requested; any page can
+  send it, so only http(s) and one per 300 ms.
 - Address bar: suggestions from history (sites, past searches, match by page title, e.g. "gm" -> Gmail), inline
   completion, X / Shift+Del removes a suggestion. Per-visit parsing cached (`Suggestions.Of`): ~28 ms per key with
   20k visits (was ~275 ms).
@@ -63,6 +67,10 @@ Add a check to `SelfTest()` in `Program.cs` for new logic (parsers, URL handling
   `buscador.txt`, default-browser button).
 - Right-click on selected text: "Buscar ... en <engine>".
 - Volume boost per tab 0-600 % (Web Audio gain), button in the toolbar.
+- Per-site zoom remembered in `zoom.json` (not in incognito); applied when a tab moves to another host.
+- Per-site blocker exceptions: menu ⋯ "Bloquear anuncios en este sitio" (hosts in `excepciones.txt`); Pie Adblock
+  keeps its own rules.
+- Finished downloads show a notice (`Toast`, never takes focus) with "Mostrar en carpeta".
 - Zoom indicator: "125 %" pill at the right end of the address bar while a tab is zoomed; a click resets to 100 %
   (setting `ZoomFactor` from code raises no `ZoomFactorChanged`, so the pill is hidden by hand).
 - YouTube is asked for H.264 instead of VP9/AV1 (script overriding `MediaSource.isTypeSupported`/`canPlayType`):
@@ -114,7 +122,8 @@ engine ~83 MB, GPU ~220 MB, Pie Adblock ~125 MB, YouTube page ~400 MB.
 
 ## Not verified on screen yet
 
-Incognito window, settings page, search-engine switch, HTTPS-first fallback, download warning, extension install
+Middle-click background tabs, tab mute, remembered tab, per-site zoom, blocker exceptions, download notice,
+incognito window, settings page, search-engine switch, HTTPS-first fallback, download warning, extension install
 confirmation, external links with several windows, bookmarks with two windows, crash reload, frozen-video fix
 with software decoding, live tab move/merge, memory-pressure unloading, Pie Adblock effectiveness.
 
