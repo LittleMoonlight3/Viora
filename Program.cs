@@ -25,7 +25,8 @@ static class Program
         Browser.StartUrl = url;
         var main = new Browser();
         main.Show();
-        new Thread(() => Listen(main)) { IsBackground = true }.Start();
+        var ui = SynchronizationContext.Current; // the app's UI thread, valid whichever window is still open
+        new Thread(() => Listen(ui)) { IsBackground = true }.Start();
         Application.Run(); // ends when the last browser window closes (Browser.FormClosed)
         return 0;
     }
@@ -51,7 +52,7 @@ static class Program
         catch (Exception e) when (e is TimeoutException or IOException) { } // running one is closing: drop the link
     }
 
-    static void Listen(Browser main)
+    static void Listen(SynchronizationContext ui)
     {
         while (true)
         {
@@ -60,7 +61,7 @@ static class Program
                 using var s = new System.IO.Pipes.NamedPipeServerStream(Pipe, System.IO.Pipes.PipeDirection.In);
                 s.WaitForConnection();
                 var url = new StreamReader(s).ReadToEnd();
-                if (!main.IsDisposed) main.BeginInvoke(() => Browser.OpenFromOutside(url));
+                ui.Post(_ => Browser.OpenFromOutside(url), null);
             }
             catch (Exception e) when (e is IOException or InvalidOperationException or ObjectDisposedException) { }
         }
@@ -131,7 +132,9 @@ static class Program
         // HTTPS first
         ok &= Browser.HttpsUrl("http://example.com/a?b=1") == "https://example.com/a?b=1"
             && Browser.HttpsUrl("http://localhost:3000/") == null && Browser.HttpsUrl("http://192.168.1.1/") == null
-            && Browser.HttpsUrl("https://example.com/") == null;
+            && Browser.HttpsUrl("https://example.com/") == null
+            && Browser.HttpsUrl("http://a.com/x:80/y") == "https://a.com/x:80/y"
+            && Browser.HttpsUrl("http://a.com:8080/p") == "https://a.com:8080/p";
         // default-browser arguments: web links pass through, files become file:// URIs, anything else is ignored
         ok &= ArgToUrl("https://www.facebook.com/x?y=1") == "https://www.facebook.com/x?y=1"
             && ArgToUrl("notaurl") == null && ArgToUrl("javascript:alert(1)") == null
@@ -300,9 +303,12 @@ static class Extensions
         if (crx.Length < 16 || crx[0] != 'C' || crx[1] != 'r' || crx[2] != '2' || crx[3] != '4') throw new InvalidDataException("La descarga no es una extensión (.crx).");
         long start = BitConverter.ToInt32(crx, 4) == 3 ? 12L + BitConverter.ToUInt32(crx, 8) : 16L + BitConverter.ToUInt32(crx, 8) + BitConverter.ToUInt32(crx, 12);
         if (start >= crx.Length) throw new InvalidDataException("Archivo .crx dañado.");
+        var fresh = dir + ".nuevo"; // the installed copy stays until the new one is fully extracted
+        if (Directory.Exists(fresh)) Directory.Delete(fresh, true);
+        using (var zip = new ZipArchive(new MemoryStream(crx, (int)start, crx.Length - (int)start)))
+            zip.ExtractToDirectory(fresh); // rejects entries that escape the folder
         if (Directory.Exists(dir)) Directory.Delete(dir, true);
-        using var zip = new ZipArchive(new MemoryStream(crx, (int)start, crx.Length - (int)start));
-        zip.ExtractToDirectory(dir); // rejects entries that escape dir
+        Directory.Move(fresh, dir);
     }
 }
 
@@ -335,7 +341,7 @@ static class History
     static void Trim(List<Visit> list)
     {
         list.RemoveRange(0, list.Count - KeepAfterTrim); // oldest first in the file
-        File.WriteAllLines(FilePath, list.Select(v => JsonSerializer.Serialize(v)));
+        Store.WriteAtomic(FilePath, string.Concat(list.Select(v => JsonSerializer.Serialize(v) + "\n")));
     }
 
     public static void Add(string title, string url)
@@ -352,7 +358,7 @@ static class History
     public static void RemoveWhere(Predicate<Visit> match)
     {
         if (Visits.RemoveAll(match) == 0) return;
-        File.WriteAllLines(FilePath, Visits.Select(v => JsonSerializer.Serialize(v)));
+        Store.WriteAtomic(FilePath, string.Concat(Visits.Select(v => JsonSerializer.Serialize(v) + "\n")));
     }
 
     public static void Clear()
@@ -374,6 +380,7 @@ static class Suggestions
 
     static (string Query, string Engine) Search(string url)
     {
+        if (!url.Contains("q=")) return default; // fast path: runs for every visit on every keystroke
         if (!Uri.TryCreate(url, UriKind.Absolute, out var u)) return default;
         string engine = u.Host.Contains("duckduckgo.") ? "DuckDuckGo" : u.Host.Contains("google.") ? "Google" : u.Host.Contains("bing.") ? "Microsoft Bing" : null;
         if (engine == null || u.AbsolutePath is not ("/" or "/search" or "/html/")) return default;
@@ -388,10 +395,24 @@ static class Suggestions
         return (s.StartsWith("www.") ? s[4..] : s).TrimEnd('/');
     }
 
+    static readonly char[] HostEnd = { '/', '?', '#', ':' };
+    public static void Prepare(IEnumerable<Visit> visits) { foreach (var v in visits) Of(v); }
+
+    // What every keystroke needs from a visit, worked out once per visit (20k visits: ~275 ms per key without it).
+    sealed record Info(string Strip, string Key, string Host, string Query, string Engine, string Lower, string[] Words);
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Visit, Info> Infos = new();
+    static Info Of(Visit v) => Infos.GetValue(v, x =>
+    {
+        var (q, e) = Search(x.Url);
+        var st = Strip(x.Url);
+        return new(st, st.ToLowerInvariant(), Host(x.Url), q, e, (x.Title + " " + st).ToLowerInvariant(),
+            x.Title.ToLowerInvariant().Split(Separators, StringSplitOptions.RemoveEmptyEntries));
+    });
+
     static string Host(string url)
     {
         var h = Strip(url);
-        int end = h.IndexOfAny(new[] { '/', '?', '#', ':' });
+        int end = h.IndexOfAny(HostEnd);
         return end < 0 ? h : h[..end];
     }
 
@@ -402,7 +423,7 @@ static class Suggestions
     {
         if (typed.Length == 0 || typed.Contains(' ')) return null;
         bool path = typed.Contains('/');
-        var best = visits.Select(v => path ? Strip(v.Url) : Host(v.Url))
+        var best = visits.Select(v => path ? Of(v).Strip : Of(v).Host)
             .Where(c => c.Length > typed.Length && c.StartsWith(typed, NoCase))
             .GroupBy(c => c.ToLowerInvariant())
             .Select(g => (Key: g.Key, N: g.Count()))
@@ -417,10 +438,11 @@ static class Suggestions
     {
         typed = typed.Trim();
         if (typed.Length == 0 || typed.Contains('/')) return null;
+        var low = typed.ToLowerInvariant();
         var hit = visits
-            .Where(v => v.Title.Length > 0 && Search(v.Url).Query == null && !Host(v.Url).StartsWith(typed, NoCase)
-                && v.Title.Split(Separators, StringSplitOptions.RemoveEmptyEntries).Any(w => w.StartsWith(typed, NoCase)))
-            .GroupBy(v => Host(v.Url).ToLowerInvariant())
+            .Where(v => Of(v) is var i && i.Words.Length > 0 && i.Query == null && !i.Host.StartsWith(typed, NoCase)
+                && i.Words.Any(w => w.StartsWith(low, StringComparison.Ordinal)))
+            .GroupBy(v => Of(v).Host.ToLowerInvariant())
             .OrderByDescending(g => g.Count()).FirstOrDefault();
         if (hit == null) return null;
         var title = hit.GroupBy(v => v.Title).OrderByDescending(t => t.Count()).First().Key; // "Gmail", not one inbox count
@@ -429,34 +451,38 @@ static class Suggestions
 
     static readonly char[] Separators = " -|:()[]@.,·–—/".ToCharArray();
 
-    // shortcut: scans the whole history on each keystroke; index it if typing ever lags
+    // Scans the whole history on each keystroke, on per-visit data worked out once (Of): ~ms for 20k visits.
     public static List<Suggestion> For(string typed, IReadOnlyList<Visit> visits, int max = 9)
     {
         typed = typed.Trim();
         if (typed.Length == 0) return new();
-        var sites = new Dictionary<string, (Suggestion S, int N)>();
+        var sites = new Dictionary<string, (Visit V, int N)>(); // Suggestion objects only for the rows shown
         var searches = new Dictionary<string, (Suggestion S, int N)>();
+        var low = typed.ToLowerInvariant();
         foreach (var v in visits)
         {
-            var (q, engine) = Search(v.Url);
+            var info = Of(v);
+            var (q, engine) = (info.Query, info.Engine);
             if (q != null)
             {
                 if (!q.Contains(typed, NoCase)) continue;
                 var key = q.ToLowerInvariant();
                 searches[key] = (new(q, v.Url, SugKind.PastSearch, engine), searches.TryGetValue(key, out var o) ? o.N + 1 : 1);
             }
-            else if ((v.Title + " " + Strip(v.Url)).Contains(typed, NoCase))
+            else if (info.Lower.Contains(low, StringComparison.Ordinal))
             {
-                var key = Strip(v.Url).ToLowerInvariant();
-                var s = new Suggestion(v.Title.Length > 0 ? v.Title : Strip(v.Url), v.Url, SugKind.Site); // newest visit's title wins
-                sites[key] = (s, sites.TryGetValue(key, out var o) ? o.N + 1 : 1);
+                ref var e = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(sites, info.Key, out _);
+                e = (v, e.N + 1); // newest visit's title wins
             }
         }
         List<Suggestion> Ranked(Dictionary<string, (Suggestion S, int N)> d) => d.Values
             .OrderByDescending(x => x.S.Text.StartsWith(typed, NoCase) || Strip(x.S.Url).StartsWith(typed, NoCase))
             .ThenByDescending(x => x.N).Select(x => x.S).ToList();
 
-        var siteList = Ranked(sites);
+        var siteList = sites.Values
+            .OrderByDescending(x => x.V.Title.StartsWith(typed, NoCase) || Of(x.V).Strip.StartsWith(typed, NoCase))
+            .ThenByDescending(x => x.N).Take(100) // partial sort; rows removed below still leave plenty
+            .Select(x => new Suggestion(x.V.Title.Length > 0 ? x.V.Title : Of(x.V).Strip, x.V.Url, SugKind.Site)).ToList();
         var result = new List<Suggestion>();
         var top = Complete(typed, visits);
         if (top == null && ByName(typed, visits) is { } named)
@@ -526,7 +552,15 @@ static class Store
     public static void Save(string file, List<Link> list)
     {
         Directory.CreateDirectory(Dir);
-        File.WriteAllText(Path.Combine(Dir, file), JsonSerializer.Serialize(list));
+        WriteAtomic(Path.Combine(Dir, file), JsonSerializer.Serialize(list));
+    }
+
+    // Write to a temp file, then swap it in: a crash mid-write leaves the old file whole, never half a file.
+    public static void WriteAtomic(string path, string text)
+    {
+        var tmp = path + ".tmp";
+        File.WriteAllText(tmp, text);
+        File.Move(tmp, path, true);
     }
 
     // First run: copy the bookmarks bar from an installed Chromium browser.
@@ -950,7 +984,7 @@ class Browser : Form
     readonly bool incognito;
     readonly ContextMenuStrip tabMenu = DarkMenu();
     int menuTab;
-    List<Link> bookmarks, shortcuts;
+    static List<Link> bookmarks, shortcuts; // one copy for all windows: a second window cannot save over the first's changes
     Link menuLink;
     Tab shown;
     Bitmap globe;
@@ -1121,8 +1155,8 @@ class Browser : Form
         Load += async (_, _) =>
         {
             var blocklist = blocklistTask ??= Task.Run(() => Blocker.Load(Path.Combine(AppContext.BaseDirectory, "bloqueo.txt")));
-            bookmarks = Store.Load("marcadores.json", Store.ImportBookmarks);
-            shortcuts = Store.Load("accesos.json", () => new()
+            bookmarks ??= Store.Load("marcadores.json", Store.ImportBookmarks);
+            shortcuts ??= Store.Load("accesos.json", () => new()
             {
                 new("youtube", "https://www.youtube.com"),
                 new("gmail", "https://mail.google.com"),
@@ -1134,10 +1168,13 @@ class Browser : Form
             // Reopen last session's tabs; they load only when selected, to keep startup fast and RAM low.
             var session = Store.Load("sesion.json", () => new());
             foreach (var s in session) await NewTab(s.Url, s.Name);
-            if (session.Count > 0) SelectTab(0);
-            else if (StartUrl == null) await NewTab();
+            if (session.Count > 0 && StartUrl == null) SelectTab(0); // opened by a link: only that page loads
+            else if (session.Count == 0 && StartUrl == null) await NewTab();
             if (StartUrl != null) await NewTab(StartUrl); // opened by clicking a link in another app
             StartUrl = null;
+            // suggestions read per-visit data worked out once; do it now, off the UI thread, not on the first keystroke
+            var visits = History.Visits.ToArray();
+            _ = Task.Run(() => Suggestions.Prepare(visits));
         };
         FormClosing += (_, _) =>
         {
@@ -1151,6 +1188,7 @@ class Browser : Form
         var idle = new System.Windows.Forms.Timer { Interval = 60_000 };
         idle.Tick += (_, _) => UnloadIdleTabs();
         idle.Start();
+        FormClosed += (_, _) => idle.Dispose(); // a closed window must not stay alive through its timer
     }
 
     record WindowPlace(int X, int Y, int W, int H, bool Maximized);
@@ -1182,7 +1220,7 @@ class Browser : Form
         bool max = IsZoomed(Handle); // ask Windows: the cached WindowState can be stale for this frameless window
         var r = max ? RestoreBounds : Bounds;
         Directory.CreateDirectory(Store.Dir);
-        File.WriteAllText(WindowFile, JsonSerializer.Serialize(new WindowPlace(r.X, r.Y, r.Width, r.Height, max)));
+        Store.WriteAtomic(WindowFile, JsonSerializer.Serialize(new WindowPlace(r.X, r.Y, r.Width, r.Height, max)));
     }
 
     // Shrinks and moves r so it lies fully inside area (nothing spills onto another monitor).
@@ -1364,6 +1402,16 @@ class Browser : Form
             core.Navigate("http://" + core.Source["https://".Length..]);
         };
         core.NavigationCompleted += (_, _) => { if (t.Volume != 100) ApplyVolume(t); }; // keep the boost after reloads
+        // The page's process died (crash, out of memory): reload it once instead of leaving a blank tab.
+        // Once only, so a page that always crashes does not loop.
+        bool reloaded = false;
+        core.ProcessFailed += (_, e) =>
+        {
+            if (e.ProcessFailedKind != CoreWebView2ProcessFailedKind.RenderProcessExited || reloaded) return;
+            reloaded = true;
+            core.Reload();
+        };
+        core.NavigationCompleted += (_, e) => { if (e.IsSuccess) reloaded = false; };
         t.View.KeyDown += (_, e) => { if (W().Shortcut(e.KeyData)) e.Handled = true; }; // keys pressed inside the page
         core.SourceChanged += (_, _) =>
         {
@@ -1393,6 +1441,9 @@ class Browser : Form
             // The store's "Añadir a Chrome" button asks for a .crx the engine sends to an invalid host
             // ("download interrupted"); install it ourselves instead.
             var m = Regex.Match(e.DownloadOperation.Uri, "x=id%3D([a-p]{32})");
+            // a download pointing at a store id only counts when the store page itself asked for it
+            if (m.Success && !(Uri.TryCreate(core.Source, UriKind.Absolute, out var page) && page.Host == "chromewebstore.google.com"))
+                m = Match.Empty;
             if (!m.Success)
             {
                 if (!Risky(e.ResultFilePath)) return;
@@ -1409,7 +1460,14 @@ class Browser : Form
                 return;
             }
             e.Cancel = true;
-            InstallExtension(core, m.Groups[1].Value);
+            var id = m.Groups[1].Value;
+            var name = core.DocumentTitle.Replace(" - Chrome Web Store", "");
+            W().BeginInvoke(() =>
+            {
+                if (MessageBox.Show(W(), $"¿Instalar la extensión \"{name}\"?\n\nPodrá leer y cambiar las páginas que su ficha indique.",
+                        "Viora: extensiones", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
+                    InstallExtension(core, id);
+            });
         };
         core.FaviconChanged += async (_, _) =>
         {
@@ -1426,6 +1484,7 @@ class Browser : Form
             }
             catch (ArgumentException) { return; } // not an image
             W().strip.Invalidate();
+            if (incognito) return; // private window: nothing about visited sites goes to disk
             bool isNew = !File.Exists(Store.IconPath(core.Source));
             Store.SaveIcon(core.Source, ms.ToArray());
             if (isNew && bookmarks.Any(b => Store.IconPath(b.Url) == Store.IconPath(core.Source))) BuildBar();
@@ -1446,8 +1505,8 @@ class Browser : Form
                         _ => 0,
                     };
                 if (kinds.EnumerateArray().Any(x => x.GetString() == "history")) History.Clear();
-                if (k != 0) _ = core.Profile.ClearBrowsingDataAsync(k).ContinueWith(_ =>
-                    core.ExecuteScriptAsync("done()"), TaskScheduler.FromCurrentSynchronizationContext());
+                if (k != 0) _ = core.Profile.ClearBrowsingDataAsync(k).ContinueWith(task =>
+                    core.ExecuteScriptAsync(task.IsFaulted ? "done('No se pudo borrar')" : "done('Listo')"), TaskScheduler.FromCurrentSynchronizationContext());
                 return;
             }
             if (msg.TryGetProperty("engine", out var eng)) { Search.Set(eng.GetString()); return; }
@@ -1496,7 +1555,7 @@ class Browser : Form
             t.View.CoreWebView2.Navigate(t.Pending);
             t.Pending = null;
         }
-        else if (!t.Started) _ = Start(t, null);
+        else if (t.Pending != null && !t.Started) _ = Start(t, null); // restored tab's first view; new tabs start in NewTab
         UpdateNav();
         if (t.View.CoreWebView2 != null) t.View.CoreWebView2.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Normal;
 
@@ -1587,7 +1646,7 @@ class Browser : Form
     {
         if (!Uri.TryCreate(url, UriKind.Absolute, out var u) || u.Scheme != "http" || HttpOnly.Contains(u.Host)) return null;
         if (u.HostNameType != UriHostNameType.Dns || !u.Host.Contains('.') || u.Host.EndsWith(".local") || u.Host.EndsWith(".localhost")) return null;
-        return "https://" + url[(u.Scheme.Length + 3)..].Replace(":80/", "/");
+        return new UriBuilder(u) { Scheme = "https", Port = u.IsDefaultPort ? -1 : u.Port }.Uri.AbsoluteUri;
     }
 
     // Started in the constructor, so the engine boots while the window is built; one for all windows.
@@ -1833,16 +1892,13 @@ class Browser : Form
         var url = Core?.Source;
         if (string.IsNullOrEmpty(Display(url))) return;
         if (bookmarks.RemoveAll(b => b.Url == url) == 0) bookmarks.Add(new(Cur.Title, url));
-        Store.Save("marcadores.json", bookmarks);
-        BuildBar();
-        UpdateNav();
+        SaveBookmarks();
     }
 
     void SaveBookmarks()
     {
         Store.Save("marcadores.json", bookmarks);
-        BuildBar();
-        UpdateNav();
+        foreach (var b in Open) { b.BuildBar(); b.UpdateNav(); }
     }
 
     // Small dark dialog to add or edit a bookmark; both fields editable. null = cancelled.
@@ -2064,7 +2120,7 @@ class Browser : Form
           if (k.includes('sites') && !confirm('Se cerrarán las sesiones de todas las webs. ¿Continuar?')) return;
           ok.textContent = 'Borrando...'; chrome.webview.postMessage({clearData: k});
         };
-        function done() { ok.textContent = 'Listo'; }
+        function done(text) { ok.textContent = text; }
         def.onclick = () => chrome.webview.postMessage({defaultBrowser: 1});
         for (const r of document.getElementsByName('engine')) r.onchange = () => chrome.webview.postMessage({engine: r.value});
         </script></body></html>
@@ -2074,6 +2130,7 @@ class Browser : Form
     {
         // default encoder escapes < > & so the data cannot close the <script> tag
         var data = JsonSerializer.Serialize(History.Recent(5000));
+        if (data.Length > 1_500_000) data = JsonSerializer.Serialize(History.Recent(1500)); // NavigateToString caps pages at 2 MB
         return $$"""
             <!doctype html><html><head><meta charset=utf-8><title>Historial</title><style>
             html,body{margin:0;background:#272929;font:13px 'Segoe UI',sans-serif;color:#E3E3E3}
