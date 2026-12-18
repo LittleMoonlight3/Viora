@@ -63,6 +63,11 @@ Add a check to `SelfTest()` in `Program.cs` for new logic (parsers, URL handling
   `buscador.txt`, default-browser button).
 - Right-click on selected text: "Buscar ... en <engine>".
 - Volume boost per tab 0-600 % (Web Audio gain), button in the toolbar.
+- Zoom indicator: "125 %" pill at the right end of the address bar while a tab is zoomed; a click resets to 100 %
+  (setting `ZoomFactor` from code raises no `ZoomFactorChanged`, so the pill is hidden by hand).
+- YouTube is asked for H.264 instead of VP9/AV1 (script overriding `MediaSource.isTypeSupported`/`canPlayType`):
+  with software decoding this cut the page process from 68-77 % to 37-47 % of one core on a 60 fps video. Limit:
+  1080p on YouTube.
 - Chrome Web Store extensions: CRX downloaded and loaded with `AddBrowserExtensionAsync`, only from the store page and
   after a confirmation. No extension toolbar UI in WebView2: "Abrir panel" opens the popup page in a tab.
 - Privacy/security: hosts blocklist on documents/scripts/pings, tracking prevention Balanced (Strict broke Gmail's
@@ -91,6 +96,21 @@ first view ready, first navigation, content loading, first navigation completed.
 `git worktree`s, launch each 3 times alternating, close with `CloseMainWindow`, compare. Remove the trace after.
 Last result (session YouTube + Facebook): window ~220 ms, engine ~230 ms, first content ~850-950 ms, YouTube
 fully loaded ~2.1-2.2 s (the last second is YouTube itself).
+
+## Measuring CPU and RAM
+
+Sum `TotalProcessorTime` deltas and `PrivateMemorySize64` over Viora and all its child processes, labelled by
+`--type=` in the command line (renderer = page, `--extension-process` = extension, gpu-process, utility...).
+For A/B tests launch each build with the same URL (opening by URL loads only that page), back up
+`%LOCALAPPDATA%\NavegadorLigero\sesion.json` first and restore it after. Last idle-ish reading: Viora UI ~46 MB,
+engine ~83 MB, GPU ~220 MB, Pie Adblock ~125 MB, YouTube page ~400 MB.
+
+## Open questions
+
+- The user says the Bing search engine "does not work". Searches do reach Bing and the result page loads; ask
+  what exactly fails (typing in the bar, clicking a result, layout) before changing code.
+- The user agreed to remove the Volume Master extension (does nothing in WebView2): they remove it themselves from
+  the extensions menu.
 
 ## Not verified on screen yet
 
