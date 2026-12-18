@@ -1377,6 +1377,16 @@ class Browser : Form
             document.addEventListener('visibilitychange', e => e.stopImmediatePropagation(), true);
             window.addEventListener('blur', e => { if (e.target === window) e.stopImmediatePropagation(); }, true);
             """);
+        // YouTube: ask for H.264 instead of VP9/AV1. Video is decoded in software (see Engine: the GPU decoder froze
+        // the picture) and VP9/AV1 cost several times more CPU there. Limit: H.264 on YouTube tops out at 1080p.
+        await core.AddScriptToExecuteOnDocumentCreatedAsync("""
+            if (/(^|\.)youtube\.com$/.test(location.hostname)) {
+              const heavy = t => /vp0?9|av01/i.test(t || '');
+              if (window.MediaSource) { const ok = MediaSource.isTypeSupported.bind(MediaSource); MediaSource.isTypeSupported = t => !heavy(t) && ok(t); }
+              const can = HTMLMediaElement.prototype.canPlayType;
+              HTMLMediaElement.prototype.canPlayType = function (t) { return heavy(t) ? '' : can.call(this, t); };
+            }
+            """);
 
         // Only where ads/trackers load. Not media, fetch or XHR: every intercepted request waits on the UI thread,
         // and intercepting video segments made YouTube freeze. Strict tracking prevention covers tracker XHRs.
