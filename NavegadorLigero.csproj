@@ -16,6 +16,8 @@
   <ItemGroup>
     <None Include="bloqueo.txt" CopyToOutputDirectory="PreserveNewest" />
     <None Include="bloqueo-extra.txt" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="bloqueo-popups.txt" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="twitch-vaft.js" CopyToOutputDirectory="PreserveNewest" />
     <None Include="viora.ico" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>

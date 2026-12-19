@@ -9,8 +9,9 @@ Goals: low RAM, fast startup, privacy, dark Chrome-like look. UI text is in Span
   `Program` (entry, single instance, self-test), `Browser` (window, tabs, toolbar, menus, settings and history pages),
   `TabStrip`, `Suggestions` (address bar), `Search` (search engine), `Blocker` (hosts blocklist), `Store` (JSON files),
   `History`, `DefaultBrowser` (Windows registration), `Theme`.
-- `bloqueo.txt`: hosts-format blocklist (StevenBlack, ~92k domains), copied next to the exe. `bloqueo-extra.txt`: ad
-  domains it lacks, found while testing (Cuevana player ads); add new ones there, not to `bloqueo.txt` (replaced on update).
+- `bloqueo.txt`: hosts-format blocklist (StevenBlack, ~92k domains), copied next to the exe. `bloqueo-popups.txt`: HaGeZi pop-up ads list
+  (~71k domains, GPL-3.0, ad networks of streaming/piracy sites). `bloqueo-extra.txt`: ad
+  domains both lack, found while testing (Cuevana player ads); add new ones there, not to `bloqueo.txt` (replaced on update).
 - `viora.ico`: app icon. `NavegadorLigero.csproj`: builds `Viora.exe`.
 
 ## Build and check
@@ -27,6 +28,11 @@ dotnet publish -c Release -r win-x64 --self-contained false -p:PublishReadyToRun
 ```
 
 Add a check to `SelfTest()` in `Program.cs` for new logic (parsers, URL handling, suggestions).
+
+Test copy beside the user's Viora: set env `VIORA_TEST_DIR=<empty folder>` and run `build-test\Viora.exe <url>`. It uses
+that folder as profile, skips the single-instance mutex/pipe and default-browser registration, and opens DevTools
+port 9333 for CDP scripts (`Runtime.evaluate`, `Input.dispatchMouseEvent`, `Page.captureScreenshot`). Close it
+with `CloseMainWindow`. Publishing still needs the user's Viora closed.
 
 ## Rules
 
@@ -80,7 +86,13 @@ Add a check to `SelfTest()` in `Program.cs` for new logic (parsers, URL handling
   Every frame: CSS hides `div[style*="2147483647"]:has(> iframe:not([src]))` (fake notification cards of video hosts).
   Tested 18 Dec 2026 on cuevana-8.plus (casino pre-roll, popups, cards gone; episode plays) and YouTube (no ads, no
   anti-adblock message, comments/search/home fine). Testing method: temporary `--remote-debugging-port` + CDP
-  (`Runtime.evaluate`, `Input.dispatchMouseEvent`, `Page.captureScreenshot`); remove it before publishing.
+  (`Runtime.evaluate`, `Input.dispatchMouseEvent`, `Page.captureScreenshot`); now built in, see `VIORA_TEST_DIR`.
+  Twitch: `twitch-vaft.js` (TwitchAdSolutions vaft, MIT, commit in its header) is registered only while a tab is on
+  twitch.tv (~480 KB). Tested 19 Dec 2026, logged out: pre-roll removed after ~50 s of black screen; a later mid-roll
+  with the streamer in a corner got through (upstream issues #370, #339). Update by replacing the file.
+  Prime Video / Disney+: not done. uBlock Origin has no rules for their in-stream ads (Disney+ stitches them into
+  the video); engine offers Widevine and PlayReady. Untested: needs an account on an ad tier.
+  Also clicked on cinecalidad.am (no popups, no visible ads).
 - Finished downloads show a notice (`Toast`, never takes focus) with "Mostrar en carpeta".
 - Zoom indicator: "125 %" pill at the right end of the address bar while a tab is zoomed; a click resets to 100 %
   (setting `ZoomFactor` from code raises no `ZoomFactorChanged`, so the pill is hidden by hand).

@@ -17,21 +17,25 @@ static class Program
         if (args.Length > 0 && args[0] == "--selftest") return SelfTest();
         var url = args.Length > 0 ? ArgToUrl(args[^1]) : null;
         // One browser per user: a link clicked in another app goes to the running one as a new tab.
-        using var single = new Mutex(true, "NavegadorLigero-" + Environment.UserName, out bool first);
+        // A test copy (VIORA_TEST_DIR) skips this and the default-browser registration, so it never touches the user's Viora.
+        using var single = new Mutex(true, Test != null ? "NavegadorLigero-test-" + Environment.ProcessId : "NavegadorLigero-" + Environment.UserName, out bool first);
         if (!first) { Forward(url); return 0; }
-        DefaultBrowser.Register();
+        if (Test == null) DefaultBrowser.Register();
         ApplicationConfiguration.Initialize();
         Application.ThreadException += (_, e) => File.WriteAllText(Path.Combine(Store.Dir, "crash.log"), e.Exception.ToString());
         Browser.StartUrl = url;
         var main = new Browser();
         main.Show();
         var ui = SynchronizationContext.Current; // the app's UI thread, valid whichever window is still open
-        new Thread(() => Listen(ui)) { IsBackground = true }.Start();
+        if (Test == null) new Thread(() => Listen(ui)) { IsBackground = true }.Start();
         Application.Run(); // ends when the last browser window closes (Browser.FormClosed)
         return 0;
     }
 
     static readonly string Pipe = "NavegadorLigero-" + Environment.UserName;
+
+    // Data folder of a test copy (env VIORA_TEST_DIR), or null. A test copy also opens DevTools port 9333 for CDP scripts.
+    public static readonly string Test = Environment.GetEnvironmentVariable("VIORA_TEST_DIR") is { Length: > 0 } d ? Path.GetFullPath(d) : null;
 
     // Windows passes a URL or a file path (.html opened from Explorer).
     public static string ArgToUrl(string a) =>
@@ -159,12 +163,13 @@ static class Blocker
 
     public static void Add(string d) => Domains.Add(d);
 
-    // Accepts hosts format ("0.0.0.0 domain") or one domain per line. bloqueo.txt is StevenBlack's list (replaced on
-    // update); bloqueo-extra.txt holds ad domains found in Viora that it lacks.
+    // Accepts hosts format ("0.0.0.0 domain") or one domain per line. bloqueo.txt is StevenBlack's list, bloqueo-popups.txt
+    // HaGeZi's pop-up ads list (GPL-3.0; ad networks of streaming/piracy sites), both replaced on update;
+    // bloqueo-extra.txt holds ad domains found in Viora that they lack. Both big lists: ~162k domains, ~16 MB.
     public static void Load(string dir)
     {
         if (Domains.Count > 0) return; // already loaded by another window
-        foreach (var path in new[] { "bloqueo.txt", "bloqueo-extra.txt" }.Select(f => Path.Combine(dir, f)).Where(File.Exists))
+        foreach (var path in new[] { "bloqueo.txt", "bloqueo-popups.txt", "bloqueo-extra.txt" }.Select(f => Path.Combine(dir, f)).Where(File.Exists))
         foreach (var raw in File.ReadLines(path))
         {
             var parts = raw.Split('#')[0].Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
@@ -577,7 +582,8 @@ static class Search
 static class Store
 {
     // data folder keeps the old name (Viora was "Navegador Ligero"): logins, session and history live here
-    public static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "NavegadorLigero");
+    // VIORA_TEST_DIR: test copy with its own empty profile, so tests run beside the user's Viora (see Program.Test)
+    public static readonly string Dir = Program.Test ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "NavegadorLigero");
     static readonly string IconDir = Path.Combine(Dir, "iconos");
 
     public static List<Link> Load(string file, Func<List<Link>> fallback)
@@ -1055,7 +1061,12 @@ class Browser : Form
     IconButton back, forward, star, extButton, volumeButton;
     CoreWebView2Environment env;
     static Task<CoreWebView2Environment> sharedEnv;
-    static Task blocklistTask; // ~92k domains read off the UI thread, while the engine starts // one engine for every window
+    static Task blocklistTask; // ~162k domains read off the UI thread, while the engine starts // one engine for every window
+    // Twitch ad script next to the exe, run only on twitch.tv pages; null when the file is missing.
+    static string twitchVaft;
+    static string TwitchVaft => twitchVaft ??= File.Exists(Path.Combine(AppContext.BaseDirectory, "twitch-vaft.js"))
+        ? "if (/(^|\\.)twitch\\.tv$/.test(location.hostname)) {\n" + File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "twitch-vaft.js")) + "\n}"
+        : null;
     static readonly List<Browser> Open = new();
     public static string StartUrl;
 
@@ -1535,6 +1546,20 @@ class Browser : Form
               });
             }
             """);
+        // Twitch: ads come inside the live video stream, so no request can be blocked. vaft (twitch-vaft.js) swaps in an
+        // ad-free copy of the stream during ads. It is ~480 KB, so it is added only while the tab is on twitch.tv: the
+        // first navigation there waits until the script is registered.
+        string twitchScript = null;
+        core.NavigationStarting += async (_, e) =>
+        {
+            var twitch = Uri.TryCreate(e.Uri, UriKind.Absolute, out var u) && (u.Host == "twitch.tv" || u.Host.EndsWith(".twitch.tv"))
+                && !Blocker.Allowed.Contains("www.twitch.tv");
+            if (twitch == (twitchScript != null) || TwitchVaft is not { } js) return;
+            if (!twitch) { core.RemoveScriptToExecuteOnDocumentCreated(twitchScript); twitchScript = null; return; }
+            e.Cancel = true;
+            twitchScript = await core.AddScriptToExecuteOnDocumentCreatedAsync(js);
+            core.Navigate(e.Uri);
+        };
 
         // Only where ads/trackers load. Not media, fetch or XHR: every intercepted request waits on the UI thread,
         // and intercepting video segments made YouTube freeze. Strict tracking prevention covers tracker XHRs.
@@ -1945,7 +1970,8 @@ class Browser : Form
                 // GPU (D3D11) video decoding recycled frame buffers: the picture froze or jumped between old frames
                 // while sound and time kept going. Software decoding costs some CPU but shows every frame.
                 "--disable-accelerated-video-decode " +
-                "--autoplay-policy=no-user-gesture-required") // a separated video keeps playing in its new window
+                "--autoplay-policy=no-user-gesture-required" // a separated video keeps playing in its new window
+                + (Program.Test != null ? " --remote-debugging-port=9333" : ""))
             { EnableTrackingPrevention = true, AreBrowserExtensionsEnabled = true });
 
     // New empty window, a little below-right of this one, on the same monitor.
