@@ -26,6 +26,7 @@ static class Program
         Browser.StartUrl = url;
         var main = new Browser();
         main.Show();
+        if (Test != null) main.WindowState = FormWindowState.Minimized; // a test copy never covers what the user is doing
         var ui = SynchronizationContext.Current; // the app's UI thread, valid whichever window is still open
         if (Test == null) new Thread(() => Listen(ui)) { IsBackground = true }.Start();
         Application.Run(); // ends when the last browser window closes (Browser.FormClosed)
@@ -669,6 +670,7 @@ class Tab
     public bool Audible, Muted; // shown as a speaker on the tab; a click there mutes/unmutes
     public DateTime AudibleAt; // last time sound started or stopped: a playlist goes quiet for a moment between videos
     public int Blocked; // ads/trackers/popups Viora's blocker stopped on the current page (check mark in the address bar)
+    public bool FromPage, Loaded; // opened by a page (link with target, window.open); has shown a document
 }
 
 // Borderless notice that never takes focus from the page (used for finished downloads).
@@ -1092,6 +1094,7 @@ class SuggestBox : Control
 
 class Browser : Form
 {
+    protected override bool ShowWithoutActivation => Program.Test != null; // test copies never take the focus
     readonly SuggestBox suggest = new();
     bool noComplete, completing;
     readonly List<Tab> tabs = new();
@@ -1161,7 +1164,7 @@ class Browser : Form
         strip.Height = S(34);
         strip.Tabs = tabs;
         strip.SelectAt += SelectTab;
-        strip.CloseAt += CloseTab;
+        strip.CloseAt += i => CloseTab(i);
         strip.MuteAt += i => { if (tabs[i].View.CoreWebView2 is { } c) c.IsMuted = !c.IsMuted; };
         strip.Add += () => _ = NewTab();
         strip.Min += () => WindowState = FormWindowState.Minimized;
@@ -1480,9 +1483,12 @@ class Browser : Form
 
     // ---- tabs ----
     // restoredTitle != null: tab from the last session, loads when first selected
+    static bool nextFromPage; // the next NewTab was asked for by a page (popup or link with a target)
+
     async Task NewTab(string url = null, string restoredTitle = null, bool background = false)
     {
-        var t = new Tab { View = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = Theme.Page } };
+        var t = new Tab { View = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = Theme.Page }, FromPage = nextFromPage };
+        nextFromPage = false;
         if (restoredTitle != null) { t.Title = restoredTitle; t.Pending = url; }
         content.Controls.Add(t.View);
         tabs.Add(t);
@@ -1704,6 +1710,7 @@ class Browser : Form
             var page = core.Source;
             var allowed = SiteHost(page) is { } site && Blocker.Allowed.Contains(site);
             if (!allowed && Blocker.AdPopup(e.Uri, e.OriginalSourceFrameInfo?.Source, page)) { CountBlocked(); return; }
+            nextFromPage = true; // NewTab reads it before its first await
             _ = W().NewTab(e.Uri);
         };
         core.IsDocumentPlayingAudioChanged += (_, _) => { t.Audible = core.IsDocumentPlayingAudio; t.AudibleAt = DateTime.UtcNow; W().strip.Invalidate(); };
@@ -1732,10 +1739,17 @@ class Browser : Form
             t.View.ZoomFactor = h != null && SiteZoom.TryGetValue(h, out var z) ? z : 1;
         };
         t.View.ZoomFactorChanged += (_, _) => { if (!incognito) RememberZoom(SiteHost(core.Source), t.View.ZoomFactor); };
+        core.ContentLoading += (_, _) => t.Loaded = true;
+        // A tab a page opened only to start a download stays blank: close it once the download is under way.
+        void CloseIfBlank(CoreWebView2DownloadOperation op = null)
+        {
+            if (t.FromPage && !t.Loaded && W() is var w && w.tabs.Count > 1 && w.tabs.IndexOf(t) is var i and >= 0) w.CloseTab(i, op);
+        }
         core.DownloadStarting += (_, e) =>
         {
             var op = e.DownloadOperation;
-            op.StateChanged += (_, _) => { if (op.State == CoreWebView2DownloadState.Completed && !W().IsDisposed) W().DownloadDone(op.ResultFilePath); };
+            e.Handled = true; // no engine flyout: Viora shows its own notice (Ctrl+J still lists every download)
+            void Started() => W().BeginInvoke(() => { if (!W().IsDisposed) W().ShowDownload(op); CloseIfBlank(op); });
             // The store's "Añadir a Chrome" button asks for a .crx the engine sends to an invalid host
             // ("download interrupted"); install it ourselves instead.
             var m = Regex.Match(e.DownloadOperation.Uri, "x=id%3D([a-p]{32})");
@@ -1744,7 +1758,7 @@ class Browser : Form
                 m = Match.Empty;
             if (!m.Success)
             {
-                if (!Risky(e.ResultFilePath)) return;
+                if (!Risky(e.ResultFilePath)) { Started(); return; }
                 // Programs and scripts run code on the PC: ask first, saying where the file comes from.
                 var d = e.GetDeferral();
                 var host = Uri.TryCreate(e.DownloadOperation.Uri, UriKind.Absolute, out var src) ? src.Host : "?";
@@ -1754,6 +1768,7 @@ class Browser : Form
                         "Puede dañar tu equipo si no confías en esa web. ¿Descargarlo?", "Viora: descarga peligrosa",
                         MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes;
                     d.Complete();
+                    if (!e.Cancel) Started(); else CloseIfBlank();
                 });
                 return;
             }
@@ -1925,7 +1940,9 @@ class Browser : Form
         if (t.View.CoreWebView2 is { } c) c.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Low;
     }
 
-    async void CloseTab(int i)
+    // keepFor: a download the tab started. Its engine must live until the file is saved (closing it left the download
+    // stuck at 100 % as a .tmp), so the tab leaves the strip now and its hidden view is freed when the download ends.
+    async void CloseTab(int i, CoreWebView2DownloadOperation keepFor = null)
     {
         if (tabs.Count == 1)
         {
@@ -1939,8 +1956,13 @@ class Browser : Form
         var t = tabs[i];
         tabs.RemoveAt(i);
         if (shown == t) shown = null;
-        t.View.Dispose();
-        t.Icon?.Dispose();
+        void Free() { t.View.Dispose(); t.Icon?.Dispose(); }
+        if (keepFor?.State == CoreWebView2DownloadState.InProgress)
+        {
+            t.View.Visible = false;
+            keepFor.StateChanged += (_, _) => { if (keepFor.State != CoreWebView2DownloadState.InProgress && !t.View.IsDisposed) Free(); };
+        }
+        else Free();
         SelectTab(i < sel ? sel - 1 : Math.Min(sel, tabs.Count - 1));
         SaveSession();
     }
@@ -1979,30 +2001,57 @@ class Browser : Form
         Store.WriteAtomic(ZoomFile, JsonSerializer.Serialize(SiteZoom));
     }
 
-    // Small notice at the bottom right of the window when a download finishes, with "Mostrar en carpeta".
-    void DownloadDone(string path)
+    // Notice at the top right of the page area from the moment a download starts: name and %, then "Descargado" with
+    // "Mostrar en carpeta" (closes 8 s later). Several downloads stack downwards. A click on the text closes it.
+    static readonly List<Toast> downloadToasts = new();
+    void ShowDownload(CoreWebView2DownloadOperation op)
     {
+        var name = Path.GetFileName(op.ResultFilePath);
         var f = new Toast { Size = new Size(S(380), S(44)) };
-        var label = new Label { Text = "\u2713  Descargado: " + Path.GetFileName(path), Dock = DockStyle.Fill, ForeColor = Theme.Text,
-            Font = Theme.Ui, TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(S(10), 0, 0, 0), AutoEllipsis = true };
+        var label = new Label { Dock = DockStyle.Fill, ForeColor = Theme.Text, Font = Theme.Ui, TextAlign = ContentAlignment.MiddleLeft,
+            Padding = new Padding(S(10), 0, 0, 0), AutoEllipsis = true };
         var show = new Button { Text = "Mostrar en carpeta", Dock = DockStyle.Right, Width = S(140), FlatStyle = FlatStyle.Flat,
-            ForeColor = Theme.Text, BackColor = Theme.Tab, Font = Theme.Ui };
+            ForeColor = Theme.Text, BackColor = Theme.Tab, Font = Theme.Ui, Visible = false };
         show.FlatAppearance.BorderSize = 0;
         show.Click += (_, _) =>
         {
-            System.Diagnostics.Process.Start("explorer.exe", $"/select,\"{path}\"");
+            System.Diagnostics.Process.Start("explorer.exe", $"/select,\"{op.ResultFilePath}\"");
             f.Close();
         };
         label.Click += (_, _) => f.Close();
         f.Controls.Add(label);
         f.Controls.Add(show);
-        var r = RectangleToScreen(ClientRectangle);
-        f.Location = new Point(r.Right - f.Width - S(16), r.Bottom - f.Height - S(16));
+        void Progress()
+        {
+            var total = (long?)op.TotalBytesToReceive ?? 0;
+            label.Text = "\u2193  Descargando: " + name + (total > 0 ? $"  {op.BytesReceived * 100 / total} %" : $"  {op.BytesReceived / 1048576} MB");
+        }
         var timer = new System.Windows.Forms.Timer { Interval = 8000 };
         timer.Tick += (_, _) => f.Close();
-        f.FormClosed += (_, _) => timer.Dispose();
-        timer.Start();
+        void State()
+        {
+            if (f.IsDisposed || op.State == CoreWebView2DownloadState.InProgress) return;
+            bool ok = op.State == CoreWebView2DownloadState.Completed;
+            label.Text = (ok ? "\u2713  Descargado: " : "\u2715  Descarga interrumpida: ") + name;
+            show.Visible = ok;
+            timer.Start();
+        }
+        EventHandler<object> bytes = (_, _) => { if (!f.IsDisposed) Progress(); }, state = (_, _) => State();
+        op.BytesReceivedChanged += bytes;
+        op.StateChanged += state;
+        f.FormClosed += (_, _) =>
+        {
+            timer.Dispose();
+            op.BytesReceivedChanged -= bytes;
+            op.StateChanged -= state;
+            downloadToasts.Remove(f);
+        };
+        Progress();
+        var r = content.RectangleToScreen(content.ClientRectangle);
+        f.Location = new Point(r.Right - f.Width - S(16), r.Top + S(12) + downloadToasts.Count * (f.Height + S(8)));
+        downloadToasts.Add(f);
         f.Show(this);
+        State(); // a small file can finish before the notice exists
     }
 
     static readonly HashSet<string> HttpOnly = new(StringComparer.OrdinalIgnoreCase);

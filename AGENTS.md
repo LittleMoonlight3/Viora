@@ -32,7 +32,9 @@ Add a check to `SelfTest()` in `Program.cs` for new logic (parsers, URL handling
 Test copy beside the user's Viora: set env `VIORA_TEST_DIR=<empty folder>` and run `build-test\Viora.exe <url>`. It uses
 that folder as profile, skips the single-instance mutex/pipe and default-browser registration, and opens DevTools
 port 9333 for CDP scripts (`Runtime.evaluate`, `Input.dispatchMouseEvent`, `Page.captureScreenshot`). Close it
-with `CloseMainWindow`. Publishing still needs the user's Viora closed.
+with `CloseMainWindow`. Publishing still needs the user's Viora closed. A test copy starts minimized and never takes
+the focus (the user may be in a full-screen game): drive it with CDP (`Runtime.evaluate` with `userGesture: true` for
+clicks), answer its message boxes with `PostMessage(WM_COMMAND, IDYES)` after checking the window's process id.
 
 ## Rules
 
@@ -100,7 +102,11 @@ with `CloseMainWindow`. Publishing still needs the user's Viora closed.
   Prime Video / Disney+: not done. uBlock Origin has no rules for their in-stream ads (Disney+ stitches them into
   the video); engine offers Widevine and PlayReady. Untested: needs an account on an ad tier.
   Also clicked on cinecalidad.am (no popups, no visible ads).
-- Finished downloads show a notice (`Toast`, never takes focus) with "Mostrar en carpeta".
+- Downloads: no engine flyout (`e.Handled`); Viora's notice (`ShowDownload`, a `Toast` that never takes focus) at the
+  top right of the page area from the start: name and %, then "Descargado" + "Mostrar en carpeta" (closes 8 s later);
+  several stack. A tab a page opened only for the download (`Tab.FromPage` and no `ContentLoading`) leaves the strip;
+  its hidden view lives until the download ends (disposing it at once left the file stuck at 100 % as a .tmp).
+  Tested 19 Dec 2026 with Discord's installer from a target=_blank link (exe: the risk dialog comes first).
 - Zoom indicator: "125 %" pill at the right end of the address bar while a tab is zoomed; a click resets to 100 %
   (setting `ZoomFactor` from code raises no `ZoomFactorChanged`, so the pill is hidden by hand).
 - YouTube is asked for H.264 instead of VP9/AV1 (script overriding `MediaSource.isTypeSupported`/`canPlayType`):
