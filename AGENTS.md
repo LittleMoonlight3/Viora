@@ -9,7 +9,8 @@ Goals: low RAM, fast startup, privacy, dark Chrome-like look. UI text is in Span
   `Program` (entry, single instance, self-test), `Browser` (window, tabs, toolbar, menus, settings and history pages),
   `TabStrip`, `Suggestions` (address bar), `Search` (search engine), `Blocker` (hosts blocklist), `Store` (JSON files),
   `History`, `DefaultBrowser` (Windows registration), `Theme`.
-- `bloqueo.txt`: hosts-format blocklist (~92k domains), copied next to the exe.
+- `bloqueo.txt`: hosts-format blocklist (StevenBlack, ~92k domains), copied next to the exe. `bloqueo-extra.txt`: ad
+  domains it lacks, found while testing (Cuevana player ads); add new ones there, not to `bloqueo.txt` (replaced on update).
 - `viora.ico`: app icon. `NavegadorLigero.csproj`: builds `Viora.exe`.
 
 ## Build and check
@@ -70,6 +71,16 @@ Add a check to `SelfTest()` in `Program.cs` for new logic (parsers, URL handling
 - Per-site zoom remembered in `zoom.json` (not in incognito); applied when a tab moves to another host.
 - Per-site blocker exceptions: menu ⋯ "Bloquear anuncios en este sitio" (hosts in `excepciones.txt`); Pie Adblock
   keeps its own rules.
+- Ad blocking beyond the hosts list:
+  YouTube script (top frame of youtube.com): deletes `adPlacements`/`adSlots`/`playerAds`/`adBreakHeartbeatParams`
+  from `JSON.parse`, `Response.json` and `ytInitialPlayerResponse`; an ad that still plays (`#movie_player.ad-showing`)
+  jumps to its end and skip is clicked; CSS hides feed/side ad boxes. Off if `www.youtube.com` is a blocker exception.
+  Popups (`Blocker.AdPopup`): dropped when the target is blocklisted or a frame opens another site (base domain;
+  about:blank and blob: frames count as other site); a frame opening its own site passes (Google sign-in, PayPal).
+  Every frame: CSS hides `div[style*="2147483647"]:has(> iframe:not([src]))` (fake notification cards of video hosts).
+  Tested 18 Dec 2026 on cuevana-8.plus (casino pre-roll, popups, cards gone; episode plays) and YouTube (no ads, no
+  anti-adblock message, comments/search/home fine). Testing method: temporary `--remote-debugging-port` + CDP
+  (`Runtime.evaluate`, `Input.dispatchMouseEvent`, `Page.captureScreenshot`); remove it before publishing.
 - Finished downloads show a notice (`Toast`, never takes focus) with "Mostrar en carpeta".
 - Zoom indicator: "125 %" pill at the right end of the address bar while a tab is zoomed; a click resets to 100 %
   (setting `ZoomFactor` from code raises no `ZoomFactorChanged`, so the pill is hidden by hand).
@@ -125,7 +136,7 @@ engine ~83 MB, GPU ~220 MB, Pie Adblock ~125 MB, YouTube page ~400 MB.
 Middle-click background tabs, tab mute, remembered tab, per-site zoom, blocker exceptions, download notice,
 incognito window, settings page, search-engine switch, HTTPS-first fallback, download warning, extension install
 confirmation, external links with several windows, bookmarks with two windows, crash reload, frozen-video fix
-with software decoding, live tab move/merge, memory-pressure unloading, Pie Adblock effectiveness.
+with software decoding, live tab move/merge, memory-pressure unloading, Pie Adblock effectiveness (Viora's own YouTube/popup blocking was tested without it, in incognito).
 
 ## Ideas not done (from a code review; reasons)
 

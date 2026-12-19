@@ -141,6 +141,14 @@ static class Program
         ok &= ArgToUrl("https://www.facebook.com/x?y=1") == "https://www.facebook.com/x?y=1"
             && ArgToUrl("notaurl") == null && ArgToUrl("javascript:alert(1)") == null
             && ArgToUrl(Environment.ProcessPath)?.StartsWith("file:///") == true;
+        // ad popups: blocklisted target, or a frame of another site; same-site frames and the page itself pass
+        Blocker.Add("popads.test");
+        ok &= Blocker.AdPopup("https://x.popads.test/a", null, "https://cine.test/")
+            && Blocker.AdPopup("https://ads.example/x", "https://player.stream.test/e/1", "https://cine.test/peli")
+            && Blocker.AdPopup("https://ads.example/x", "about:blank", "https://cine.test/peli")
+            && !Blocker.AdPopup("https://accounts.google.com/o", "https://accounts.google.com/gsi", "https://site.test/")
+            && !Blocker.AdPopup("https://other.test/", "https://cine.test/peli", "https://cine.test/peli")
+            && !Blocker.AdPopup("https://other.test/", null, "https://cine.test/");
         return ok ? 0 : 1;
     }
 }
@@ -151,10 +159,12 @@ static class Blocker
 
     public static void Add(string d) => Domains.Add(d);
 
-    // Accepts hosts format ("0.0.0.0 domain") or one domain per line.
-    public static void Load(string path)
+    // Accepts hosts format ("0.0.0.0 domain") or one domain per line. bloqueo.txt is StevenBlack's list (replaced on
+    // update); bloqueo-extra.txt holds ad domains found in Viora that it lacks.
+    public static void Load(string dir)
     {
-        if (!File.Exists(path) || Domains.Count > 0) return; // already loaded by another window
+        if (Domains.Count > 0) return; // already loaded by another window
+        foreach (var path in new[] { "bloqueo.txt", "bloqueo-extra.txt" }.Select(f => Path.Combine(dir, f)).Where(File.Exists))
         foreach (var raw in File.ReadLines(path))
         {
             var parts = raw.Split('#')[0].Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
@@ -173,6 +183,25 @@ static class Blocker
     {
         Directory.CreateDirectory(Store.Dir);
         Store.WriteAtomic(AllowedFile, string.Join("\n", Allowed));
+    }
+
+    // Popup to drop: it goes to a blocklisted host, or a frame opens another site (video players embedded in frames open
+    // ad tabs on the first click). A frame opening its own site still works ("Sign in with Google", PayPal buttons).
+    // shortcut: ad popups opened by the top page itself pass unless their host is in the list.
+    public static bool AdPopup(string target, string frame, string page)
+    {
+        if (!Uri.TryCreate(target, UriKind.Absolute, out var t)) return false;
+        if (IsBlocked(t.Host)) return true;
+        if (frame == null || frame == page) return false;
+        var f = Uri.TryCreate(frame, UriKind.Absolute, out var u) && u.Host.Length > 0 ? u.Host : null;
+        return f == null || BaseDomain(f) != BaseDomain(t.Host);
+    }
+
+    // "player.example.com" -> "example.com". shortcut: wrong for two-part suffixes like co.uk; fine for comparing sites.
+    static string BaseDomain(string host)
+    {
+        var p = host.Split('.');
+        return p.Length <= 2 ? host.ToLowerInvariant() : (p[^2] + "." + p[^1]).ToLowerInvariant();
     }
 
     // Blocks the domain and all its subdomains.
@@ -1240,7 +1269,7 @@ class Browser : Form
 
         Load += async (_, _) =>
         {
-            var blocklist = blocklistTask ??= Task.Run(() => Blocker.Load(Path.Combine(AppContext.BaseDirectory, "bloqueo.txt")));
+            var blocklist = blocklistTask ??= Task.Run(() => Blocker.Load(AppContext.BaseDirectory));
             bookmarks ??= Store.Load("marcadores.json", Store.ImportBookmarks);
             shortcuts ??= Store.Load("accesos.json", () => new()
             {
@@ -1457,6 +1486,55 @@ class Browser : Form
               HTMLMediaElement.prototype.canPlayType = function (t) { return heavy(t) ? '' : can.call(this, t); };
             }
             """);
+        // Fake notification cards ("Don't miss your chance", "Are you 18+?") that video hosts draw in source-less frames
+        // inside a top-most fixed box, from their own domain (so the hosts list cannot catch them). Runs in every frame.
+        await core.AddScriptToExecuteOnDocumentCreatedAsync("""
+            addEventListener('DOMContentLoaded', () => {
+              const s = document.createElement('style');
+              s.textContent = 'div[style*="2147483647"]:has(> iframe:not([src])) { display: none !important; }';
+              (document.head || document.documentElement).appendChild(s);
+            });
+            """);
+        // YouTube ads come from youtube.com itself, so the hosts list cannot catch them. Remove the ad fields from the
+        // player data (page JSON, fetch replies, the inline ytInitialPlayerResponse), jump over any ad that still plays,
+        // hide ad boxes. shortcut: selectors and field names break when YouTube renames them; update them then.
+        if (!Blocker.Allowed.Contains("www.youtube.com"))
+            await core.AddScriptToExecuteOnDocumentCreatedAsync("""
+            if (/(^|\.)youtube\.com$/.test(location.hostname)) {
+              const keys = ['adPlacements', 'adSlots', 'playerAds', 'adBreakHeartbeatParams'];
+              const prune = o => {
+                if (o && typeof o === 'object') {
+                  for (const k of keys) if (k in o) delete o[k];
+                  if (o.playerResponse) prune(o.playerResponse);
+                }
+                return o;
+              };
+              const parse = JSON.parse;
+              JSON.parse = function () { return prune(parse.apply(this, arguments)); };
+              const json = Response.prototype.json;
+              Response.prototype.json = function () { return json.call(this).then(prune); };
+              let ipr;
+              Object.defineProperty(window, 'ytInitialPlayerResponse', { configurable: true, get: () => ipr, set: v => { ipr = prune(v); } });
+              setInterval(() => {
+                const p = document.getElementById('movie_player');
+                if (!p || !p.classList.contains('ad-showing')) return;
+                const v = p.querySelector('video');
+                if (v && isFinite(v.duration)) v.currentTime = v.duration;
+                const skip = p.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern');
+                if (skip) skip.click();
+              }, 300);
+              addEventListener('DOMContentLoaded', () => {
+                const s = document.createElement('style');
+                s.textContent = `#masthead-ad, #player-ads, ytd-ad-slot-renderer, ytd-in-feed-ad-layout-renderer,
+                  ytd-banner-promo-renderer, ytd-statement-banner-renderer, ytd-promoted-sparkles-web-renderer,
+                  ytd-promoted-video-renderer, ytd-display-ad-renderer, ytd-compact-promoted-video-renderer,
+                  ytd-action-companion-ad-renderer, ytd-merch-shelf-renderer, .ytp-ad-overlay-container,
+                  ytd-rich-item-renderer:has(ytd-ad-slot-renderer), ytd-reel-video-renderer:has(ytd-ad-slot-renderer),
+                  ytd-engagement-panel-section-list-renderer[target-id="engagement-panel-ads"] { display: none !important; }`;
+                document.head.appendChild(s);
+              });
+            }
+            """);
 
         // Only where ads/trackers load. Not media, fetch or XHR: every intercepted request waits on the UI thread,
         // and intercepting video segments made YouTube freeze. Strict tracking prevention covers tracker XHRs.
@@ -1541,7 +1619,14 @@ class Browser : Form
             e.MenuItems.Insert(copy.m != null ? copy.i + 1 : 0, item);
         };
         core.HistoryChanged += (_, _) => { if (W() is var w && w.Cur == t) w.UpdateNav(); };
-        core.NewWindowRequested += (_, e) => { e.Handled = true; _ = W().NewTab(e.Uri); }; // popups become tabs
+        core.NewWindowRequested += (_, e) => // popups become tabs, ad popups are dropped
+        {
+            e.Handled = true;
+            var page = core.Source;
+            var allowed = SiteHost(page) is { } site && Blocker.Allowed.Contains(site);
+            if (!allowed && Blocker.AdPopup(e.Uri, e.OriginalSourceFrameInfo?.Source, page)) return;
+            _ = W().NewTab(e.Uri);
+        };
         core.IsDocumentPlayingAudioChanged += (_, _) => { t.Audible = core.IsDocumentPlayingAudio; W().strip.Invalidate(); };
         core.IsMutedChanged += (_, _) => { t.Muted = core.IsMuted; W().strip.Invalidate(); };
         // Middle click / Ctrl+click on a link: like Chrome, open it in a tab behind the current one. The engine does not

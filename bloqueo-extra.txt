@@ -1,0 +1,9 @@
+# Ad domains the StevenBlack list lacks, found while testing in Viora. One domain per line; subdomains included.
+# Cuevana player: casino pre-roll video (overroll) and its click-through popups
+doo.lat
+adangle.online
+pin-up.world
+# video host frames (allisonargueworker etc.): in-page 'raffle' / '18+' ad cards
+guidepaparazzisurface.com
+# Cuevana player: fake notification cards ('Don't miss your chance', 'Are you 18+?'), adangle network
+agl003.com
