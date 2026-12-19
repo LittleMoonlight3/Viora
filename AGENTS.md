@@ -104,7 +104,8 @@ clicks), answer its message boxes with `PostMessage(WM_COMMAND, IDYES)` after ch
   Also clicked on cinecalidad.am (no popups, no visible ads).
 - Downloads: no engine flyout (`e.Handled`); Viora's notice (`ShowDownload`, a `Toast` that never takes focus) at the
   top right of the page area from the start: name and %, then "Descargado" + "Mostrar en carpeta" (closes 8 s later);
-  several stack. A tab a page opened only for the download (`Tab.FromPage` and no `ContentLoading`) leaves the strip;
+  several stack. A tab a page or another app (`OpenFromOutside`: Discord file links) opened for the download leaves the
+  strip (`Tab.FromPage`, and no `ContentLoading` or the download began within 1 min of opening, e.g. Drive/Mediafire pages);
   its hidden view lives until the download ends (disposing it at once left the file stuck at 100 % as a .tmp).
   Tested 19 Dec 2026 with Discord's installer from a target=_blank link (exe: the risk dialog comes first).
 - Zoom indicator: "125 %" pill at the right end of the address bar while a tab is zoomed; a click resets to 100 %

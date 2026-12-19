@@ -671,6 +671,7 @@ class Tab
     public DateTime AudibleAt; // last time sound started or stopped: a playlist goes quiet for a moment between videos
     public int Blocked; // ads/trackers/popups Viora's blocker stopped on the current page (check mark in the address bar)
     public bool FromPage, Loaded; // opened by a page (link with target, window.open); has shown a document
+    public readonly DateTime Opened = DateTime.UtcNow;
 }
 
 // Borderless notice that never takes focus from the page (used for finished downloads).
@@ -1122,7 +1123,9 @@ class Browser : Form
         if (w == null) return;
         if (w.WindowState == FormWindowState.Minimized) w.WindowState = FormWindowState.Normal;
         w.Activate();
-        if (!string.IsNullOrEmpty(url)) _ = w.NewTab(url);
+        if (string.IsNullOrEmpty(url)) return;
+        nextFromPage = true; // like a page's popup: closed if it only starts a download (Discord file links)
+        _ = w.NewTab(url);
     }
     readonly Tab adopted;
     readonly bool secondary; // window made by separating a tab or from the menu: no session restore, no saved placement
@@ -1740,10 +1743,12 @@ class Browser : Form
         };
         t.View.ZoomFactorChanged += (_, _) => { if (!incognito) RememberZoom(SiteHost(core.Source), t.View.ZoomFactor); };
         core.ContentLoading += (_, _) => t.Loaded = true;
-        // A tab a page opened only to start a download stays blank: close it once the download is under way.
+        // A tab a page opened to start a download is closed once the download is under way: one that stayed blank, or
+        // one whose download began within a minute (pages in between, e.g. Google Drive's "Descargar de todas formas").
+        // A tab used longer than that is the user's page and stays.
         void CloseIfBlank(CoreWebView2DownloadOperation op = null)
         {
-            if (t.FromPage && !t.Loaded && W() is var w && w.tabs.Count > 1 && w.tabs.IndexOf(t) is var i and >= 0) w.CloseTab(i, op);
+            if (t.FromPage && (!t.Loaded || DateTime.UtcNow - t.Opened < TimeSpan.FromMinutes(1)) && W() is var w && w.tabs.Count > 1 && w.tabs.IndexOf(t) is var i and >= 0) w.CloseTab(i, op);
         }
         core.DownloadStarting += (_, e) =>
         {
