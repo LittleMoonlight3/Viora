@@ -209,6 +209,10 @@ static class Blocker
         return p.Length <= 2 ? host.ToLowerInvariant() : (p[^2] + "." + p[^1]).ToLowerInvariant();
     }
 
+    // Sites whose ads Viora removes with page scripts or CSS (no request blocked): YouTube, Twitch, and the `sites` map of
+    // the ad CSS script. Keep in step with them: these show the check mark even when nothing was blocked.
+    public static readonly string[] ScriptedSites = { "youtube.com", "twitch.tv", "bing.com" };
+
     // Blocks the domain and all its subdomains.
     public static bool IsBlocked(string host)
     {
@@ -663,6 +667,8 @@ class Tab
     public DateTime HiddenAt = DateTime.MaxValue;
     public int Volume = 100; // percent, 0-600
     public bool Audible, Muted; // shown as a speaker on the tab; a click there mutes/unmutes
+    public DateTime AudibleAt; // last time sound started or stopped: a playlist goes quiet for a moment between videos
+    public int Blocked; // ads/trackers/popups Viora's blocker stopped on the current page (check mark in the address bar)
 }
 
 // Borderless notice that never takes focus from the page (used for finished downloads).
@@ -892,7 +898,32 @@ class AddressBox : Control
     Rectangle ZoomRect => zoom == null ? Rectangle.Empty
         : new Rectangle(Width - (int)(64 * K), (int)(5 * K), (int)(54 * K), Height - (int)(10 * K));
 
-    protected override void OnMouseMove(MouseEventArgs e) => Cursor = ZoomRect.Contains(e.Location) ? Cursors.Hand : Cursors.Default;
+    // Check mark (and count) left of the zoom pill while Viora's ad blocker works on this page; null hides it.
+    string blocked;
+    readonly ToolTip tip = new();
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public string Blocked
+    {
+        get => blocked;
+        set { if (blocked == value) return; blocked = value; PerformLayout(); Invalidate(); }
+    }
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public string BlockedTip { get; set; }
+
+    Rectangle BlockRect => blocked == null ? Rectangle.Empty
+        : new Rectangle(Width - (int)(((zoom == null ? 10 : 70) + 50) * K), (int)(5 * K), (int)(46 * K), Height - (int)(10 * K));
+
+    static readonly Color Checked = Color.FromArgb(0x7D, 0xD8, 0x8C); // green check: blocker working
+    bool overBlock;
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        Cursor = ZoomRect.Contains(e.Location) ? Cursors.Hand : Cursors.Default;
+        var over = BlockRect.Contains(e.Location);
+        if (over == overBlock) return;
+        overBlock = over;
+        if (over) tip.Show(BlockedTip, this, BlockRect.Left, Height); else tip.Hide(this);
+    }
+    protected override void OnMouseLeave(EventArgs e) { overBlock = false; tip.Hide(this); base.OnMouseLeave(e); }
     protected override void OnMouseClick(MouseEventArgs e) { if (ZoomRect.Contains(e.Location)) ZoomReset?.Invoke(); }
 
     public AddressBox()
@@ -903,12 +934,13 @@ class AddressBox : Control
         Controls.Add(Box);
         Box.GotFocus += (_, _) => { Invalidate(); BeginInvoke(Box.SelectAll); };
         Box.LostFocus += (_, _) => Invalidate();
+        Disposed += (_, _) => tip.Dispose();
     }
 
     protected override void OnLayout(LayoutEventArgs e)
     {
         int x = (int)(34 * K);
-        int right = zoom == null ? (int)(14 * K) : (int)(70 * K);
+        int right = (int)(((zoom == null ? 14 : 70) + (blocked == null ? 0 : 50)) * K);
         Box.SetBounds(x, (Height - Box.Height) / 2, Width - x - right, Box.Height);
     }
 
@@ -921,6 +953,16 @@ class AddressBox : Control
         using (var b = new SolidBrush(Theme.Field)) g.FillPath(b, path);
         if (Box.Focused) using (var p = new Pen(Theme.Focus, 2 * K)) g.DrawPath(p, path);
         Theme.Glyph(g, "\uE721", new Rectangle((int)(10 * K), 0, (int)(18 * K), Height), Theme.Text, Theme.IconS);
+        if (blocked != null)
+        {
+            var c = BlockRect;
+            using (var pill = Theme.Round(c, c.Height / 2f))
+            using (var b = new SolidBrush(Theme.Tab)) g.FillPath(b, pill);
+            var check = new Rectangle(c.X + (int)(4 * K), c.Y, (int)(16 * K), c.Height);
+            Theme.Glyph(g, "\uE73E", check, Checked, Theme.IconS);
+            TextRenderer.DrawText(g, blocked, Font, new Rectangle(check.Right, c.Y, c.Right - check.Right - (int)(4 * K), c.Height), Checked,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        }
         if (zoom == null) return;
         var z = ZoomRect;
         using (var pill = Theme.Round(z, z.Height / 2f))
@@ -1497,12 +1539,19 @@ class Browser : Form
               HTMLMediaElement.prototype.canPlayType = function (t) { return heavy(t) ? '' : can.call(this, t); };
             }
             """);
-        // Fake notification cards ("Don't miss your chance", "Are you 18+?") that video hosts draw in source-less frames
-        // inside a top-most fixed box, from their own domain (so the hosts list cannot catch them). Runs in every frame.
+        // Ads a site serves from its own domain, so the hosts list cannot catch them, hidden with CSS. Runs in every frame.
+        // All sites: fake notification cards ("Don't miss your chance", "Are you 18+?") video hosts draw in source-less
+        // frames inside a top-most fixed box. Per site: add a host and its selectors to `sites`.
         await core.AddScriptToExecuteOnDocumentCreatedAsync("""
             addEventListener('DOMContentLoaded', () => {
+              const sites = {
+                'bing.com': 'li.b_ad, #b_wt_adepd, #b_pole:has(.b_PolePAContainer), #b_context li:has(.b_adPATitleBlock)',
+              };
+              let css = 'div[style*="2147483647"]:has(> iframe:not([src]))';
+              const h = location.hostname;
+              for (const d in sites) if (h === d || h.endsWith('.' + d)) css += ', ' + sites[d];
               const s = document.createElement('style');
-              s.textContent = 'div[style*="2147483647"]:has(> iframe:not([src])) { display: none !important; }';
+              s.textContent = css + ' { display: none !important; }';
               (document.head || document.documentElement).appendChild(s);
             });
             """);
@@ -1572,8 +1621,13 @@ class Browser : Form
         {
             if (Blocker.Allowed.Count > 0 && SiteHost(core.Source) is { } site && Blocker.Allowed.Contains(site)) return; // site exception
             if (Uri.TryCreate(e.Request.Uri, UriKind.Absolute, out var u) && Blocker.IsBlocked(u.Host))
+            {
                 e.Response = env.CreateWebResourceResponse(null, 403, "Blocked", "");
+                CountBlocked();
+            }
         };
+        void CountBlocked() { t.Blocked++; if (W() is var w && w.Cur == t) w.ShowBlocked(); }
+        core.NavigationStarting += (_, _) => { t.Blocked = 0; if (W() is var w && w.Cur == t) w.ShowBlocked(); };
         string lastLogged = null;
         core.DocumentTitleChanged += (_, _) =>
         {
@@ -1649,10 +1703,10 @@ class Browser : Form
             e.Handled = true;
             var page = core.Source;
             var allowed = SiteHost(page) is { } site && Blocker.Allowed.Contains(site);
-            if (!allowed && Blocker.AdPopup(e.Uri, e.OriginalSourceFrameInfo?.Source, page)) return;
+            if (!allowed && Blocker.AdPopup(e.Uri, e.OriginalSourceFrameInfo?.Source, page)) { CountBlocked(); return; }
             _ = W().NewTab(e.Uri);
         };
-        core.IsDocumentPlayingAudioChanged += (_, _) => { t.Audible = core.IsDocumentPlayingAudio; W().strip.Invalidate(); };
+        core.IsDocumentPlayingAudioChanged += (_, _) => { t.Audible = core.IsDocumentPlayingAudio; t.AudibleAt = DateTime.UtcNow; W().strip.Invalidate(); };
         core.IsMutedChanged += (_, _) => { t.Muted = core.IsMuted; W().strip.Invalidate(); };
         // Middle click / Ctrl+click on a link: like Chrome, open it in a tab behind the current one. The engine does not
         // say how a new window was asked for, so the page tells us (top frame only: frames cannot message the host).
@@ -1825,7 +1879,7 @@ class Browser : Form
         }
     }
 
-    // Tabs unseen for 10 min are unloaded (page freed, reloads on click), like Chrome's tab discarding.
+    // Tabs unseen for 5 min are unloaded (page freed, reloads on click), like Chrome's tab discarding.
     // Keeps RAM flat after hours of use with many tabs.
     // Under memory pressure (engine above 1 GB) the wait drops to 3 min, longest-hidden first.
     // Fixed, not a share of RAM: RAM/8 on a 32 GB PC meant 4 GB and the mode never kicked in.
@@ -1834,11 +1888,11 @@ class Browser : Form
     {
         if (env == null) return;
         const long limit = 1L << 30;
-        var wait = EngineBytes(env) > limit ? TimeSpan.FromMinutes(3) : TimeSpan.FromMinutes(10);
+        var wait = EngineBytes(env) > limit ? TimeSpan.FromMinutes(3) : TimeSpan.FromMinutes(5);
         foreach (var t in tabs.OrderBy(x => x.HiddenAt))
         {
             var c = t.View.CoreWebView2;
-            if (t == Cur || t.Pending != null || c == null || c.IsDocumentPlayingAudio) continue;
+            if (t == Cur || t.Pending != null || c == null || Listening(t)) continue;
             if (DateTime.UtcNow - t.HiddenAt < wait) continue;
             var url = Display(c.Source);
             if (url.Length == 0) continue; // new-tab / history pages are already tiny
@@ -1847,6 +1901,11 @@ class Browser : Form
             c.Navigate("about:blank");
         }
     }
+
+    // The user hears this tab: sound now, or sound stopped under 3 min ago (gap between playlist videos). Muted or silent
+    // videos do not count, so they are still unloaded.
+    static bool Listening(Tab t) => t.View.CoreWebView2 is { } c && !c.IsMuted
+        && (c.IsDocumentPlayingAudio || DateTime.UtcNow - t.AudibleAt < TimeSpan.FromMinutes(3) && t.AudibleAt != default);
 
     // Private memory of every engine process (shared by all windows).
     static long EngineBytes(CoreWebView2Environment env)
@@ -1859,9 +1918,10 @@ class Browser : Form
     }
 
     // Background tab: ask the engine to trim its memory. Not frozen (TrySuspend): that paused videos,
-    // including muted ones the audio check could not see. Idle tabs are still unloaded after 30 min.
+    // including muted ones the audio check could not see. Idle tabs are still unloaded after 5 min (UnloadIdleTabs).
     static void Sleep(Tab t)
     {
+        if (Listening(t)) return; // trimming memory under playing audio is not worth a stutter
         if (t.View.CoreWebView2 is { } c) c.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Low;
     }
 
@@ -2050,6 +2110,21 @@ class Browser : Form
         star.Invalidate();
         var z = Cur?.View.ZoomFactor ?? 1;
         address.Zoom = Math.Abs(z - 1) < 0.005 ? null : $"{Math.Round(z * 100)} %";
+        ShowBlocked();
+    }
+
+    // Green check in the address bar: shown when the blocker stopped something on this page, or on YouTube/Twitch
+    // where scripts remove the ads without blocking a request. Hidden for sites in the exception list.
+    void ShowBlocked()
+    {
+        var t = Cur;
+        var site = SiteHost(Core?.Source);
+        bool scripted = site != null && Blocker.ScriptedSites.Any(d => site == d || site.EndsWith("." + d));
+        bool on = t != null && site != null && !Blocker.Allowed.Contains(site) && (t.Blocked > 0 || scripted);
+        address.Blocked = !on ? null : t.Blocked > 0 ? t.Blocked.ToString() : "";
+        address.BlockedTip = !on ? null : t.Blocked > 0
+            ? $"Bloqueador de Viora activo: detuvo {t.Blocked} anuncios, rastreadores o ventanas emergentes en esta página"
+            : "Bloqueador de Viora activo: quita los anuncios de este sitio";
     }
 
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);

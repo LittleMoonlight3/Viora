@@ -60,7 +60,8 @@ with `CloseMainWindow`. Publishing still needs the user's Viora closed.
 - Frameless dark window, tabs in the title bar, maximize keeps the taskbar visible, remembers monitor/position/state.
 - Tabs: drag to reorder, drag out to a new window, drag onto another window to merge (live, no reload),
   drop marker while dragging, close last tab shows the new-tab page. Restored tabs start their engine only when
-  first selected. Idle tabs unload after 10 min (3 min when the engine uses > 1 GB); current and audible tabs never.
+  first selected. Idle tabs unload after 5 min (3 min when the engine uses > 1 GB); never the current tab nor one the user hears
+  (`Listening`: sound now or in the last 3 min, so playlist gaps count; muted tabs do not), which is also not trimmed.
   The open tab is remembered across restarts (`pestana-activa.txt`). A speaker on audible tabs mutes/unmutes.
   Middle click / Ctrl+click on a link opens a background tab: an injected script (top frame only) posts
   `{bgTab: url}` because WebView2's NewWindowRequested does not say how the window was requested; any page can
@@ -83,7 +84,13 @@ with `CloseMainWindow`. Publishing still needs the user's Viora closed.
   jumps to its end and skip is clicked; CSS hides feed/side ad boxes. Off if `www.youtube.com` is a blocker exception.
   Popups (`Blocker.AdPopup`): dropped when the target is blocklisted or a frame opens another site (base domain;
   about:blank and blob: frames count as other site); a frame opening its own site passes (Google sign-in, PayPal).
-  Every frame: CSS hides `div[style*="2147483647"]:has(> iframe:not([src]))` (fake notification cards of video hosts).
+  Every frame: CSS hides `div[style*="2147483647"]:has(> iframe:not([src]))` (fake notification cards of video hosts)
+  plus per-site selectors in the script's `sites` map (Bing: sponsored results and shopping carousel). Sites with
+  scripts/CSS are listed in `Blocker.ScriptedSites`: keep it in step.
+  Address bar: green check + count (`Tab.Blocked`: blocked requests and popups since the page started) left of the zoom
+  pill, tooltip explains; also shown on `ScriptedSites`; hidden on exception sites.
+  Pie Adblock: tested without it (test profile has no extensions) on YouTube, Bing, Cuevana, Cinecalidad, GitHub: no ads
+  left after the Bing rules. Facebook untested (needs login). It costs ~130 MB.
   Tested 18 Dec 2026 on cuevana-8.plus (casino pre-roll, popups, cards gone; episode plays) and YouTube (no ads, no
   anti-adblock message, comments/search/home fine). Testing method: temporary `--remote-debugging-port` + CDP
   (`Runtime.evaluate`, `Input.dispatchMouseEvent`, `Page.captureScreenshot`); now built in, see `VIORA_TEST_DIR`.
