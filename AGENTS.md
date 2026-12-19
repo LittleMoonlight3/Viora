@@ -132,7 +132,10 @@ clicks), answer its message boxes with `PostMessage(WM_COMMAND, IDYES)` after ch
 - `Repaint()` calls `NotifyParentWindowPositionChanged` through the private `_coreWebView2Controller` field on
   monitor/state change; hiding/showing the view to repaint froze video, so it is not done.
 - Memory threshold is a fixed 1 GB (RAM/8 never triggered on a 32 GB PC).
-- Popup windows from pages become tabs.
+- Popup windows from pages become tabs, as the page's real popup (`NewWindow` set under a deferral, so `window.opener`
+  and `postMessage` work; `WindowCloseRequested` closes the tab). Without it Google sign-in on X stayed grey and opened X twice.
+  Tested 19 Dec 2026 with a window.open test page (opener message received, window.close closed the tab); the real X +
+  Google flow was not clicked through (test copy is minimized and has no account).
 
 ## Measuring startup
 

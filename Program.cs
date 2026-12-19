@@ -1488,7 +1488,9 @@ class Browser : Form
     // restoredTitle != null: tab from the last session, loads when first selected
     static bool nextFromPage; // the next NewTab was asked for by a page (popup or link with a target)
 
-    async Task NewTab(string url = null, string restoredTitle = null, bool background = false)
+    // popup: the page's window.open request; the tab becomes that window, so window.opener works (Google sign-in
+    // on other sites waits for its popup's message: without it X stayed grey and the login reopened X in a 2nd tab).
+    async Task NewTab(string url = null, string restoredTitle = null, bool background = false, CoreWebView2NewWindowRequestedEventArgs popup = null)
     {
         var t = new Tab { View = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = Theme.Page }, FromPage = nextFromPage };
         nextFromPage = false;
@@ -1499,10 +1501,10 @@ class Browser : Form
         if (restoredTitle != null) { t.View.Visible = false; strip.Invalidate(); return; }
         if (background) { t.View.Visible = false; t.HiddenAt = DateTime.UtcNow; strip.Invalidate(); } // middle click: stay here
         else SelectTab(tabs.Count - 1);
-        await Start(t, url);
+        await Start(t, url, popup);
     }
 
-    async Task Start(Tab t, string url)
+    async Task Start(Tab t, string url, CoreWebView2NewWindowRequestedEventArgs popup = null)
     {
         t.Started = true;
         if (incognito)
@@ -1714,8 +1716,11 @@ class Browser : Form
             var allowed = SiteHost(page) is { } site && Blocker.Allowed.Contains(site);
             if (!allowed && Blocker.AdPopup(e.Uri, e.OriginalSourceFrameInfo?.Source, page)) { CountBlocked(); return; }
             nextFromPage = true; // NewTab reads it before its first await
-            _ = W().NewTab(e.Uri);
+            var d = e.GetDeferral();
+            W().NewTab(e.Uri, popup: e).ContinueWith(_ => d.Complete(), TaskScheduler.FromCurrentSynchronizationContext());
         };
+        // window.close() from the page (a sign-in popup that finished): close its tab
+        core.WindowCloseRequested += (_, _) => W().BeginInvoke(() => { if (W().tabs.IndexOf(t) is var i and >= 0) W().CloseTab(i); });
         core.IsDocumentPlayingAudioChanged += (_, _) => { t.Audible = core.IsDocumentPlayingAudio; t.AudibleAt = DateTime.UtcNow; W().strip.Invalidate(); };
         core.IsMutedChanged += (_, _) => { t.Muted = core.IsMuted; W().strip.Invalidate(); };
         // Middle click / Ctrl+click on a link: like Chrome, open it in a tab behind the current one. The engine does not
@@ -1866,7 +1871,8 @@ class Browser : Form
             if (W().Cur == t) { core.Navigate(t.Pending); t.Pending = null; } // restored tab opened by a click
             return;
         }
-        if (url == null) { core.NavigateToString(NewTabHtml()); if (Cur == t) address.Box.Focus(); }
+        if (popup != null) popup.NewWindow = core; // the engine loads the popup's address itself
+        else if (url == null) { core.NavigateToString(NewTabHtml()); if (Cur == t) address.Box.Focus(); }
         else core.Navigate(url);
     }
 
